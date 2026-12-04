@@ -1,0 +1,15 @@
+# Test binary, build with `go test -c`
+*.test
+
+# Output of the go coverage tool
+*.out
+
+tmp
+
+/server
+/link-seeder
+
+.DS_Store
+__debug_bin
+.idea
+.env

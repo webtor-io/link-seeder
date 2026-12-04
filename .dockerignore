@@ -1,0 +1,9 @@
+.git
+.github
+.vscode
+.dockerignore
+*Dockerfile*
+README.md
+LICENSE
+__debug_bin
+.DS_Store
