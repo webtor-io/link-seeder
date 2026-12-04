@@ -13,6 +13,8 @@ func configure(app *cli.App) {
 	app.Flags = cs.RegisterPromFlags(app.Flags)
 	app.Flags = s.RegisterWebFlags(app.Flags)
 	app.Flags = s.RegisterSeederFlags(app.Flags)
+	app.Flags = s.RegisterSourceFlags(app.Flags)
+	app.Flags = s.RegisterCacheFlags(app.Flags)
 	app.Action = run
 }
 
@@ -21,6 +23,12 @@ func run(c *cli.Context) error {
 
 	// Setting TouchMap
 	touchMap := s.NewTouchMap(c)
+
+	// Setting source client and cache switch: their start lines come now,
+	// LinkSeeder reads through them once it has the store.
+	sourceClient := s.NewSourceClient(c)
+	cacheSwitch := s.NewCacheSwitch(c)
+	_, _ = sourceClient, cacheSwitch
 
 	// Setting LinkSeeder
 	linkSeeder := s.NewLinkSeeder(c, touchMap)

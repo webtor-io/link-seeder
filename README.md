@@ -47,7 +47,23 @@ Only `404`, `424 off` and the query answers above exist in this skeleton.
 | `--port` | `WEB_PORT` | `8080` | HTTP port |
 | `--data-dir` | `DATA_DIR` | `os.TempDir()` | root of the shards (`<dir>*` as in the seeder) |
 | `--stream-stall-timeout` | `STREAM_STALL_TIMEOUT` | `10m` | cancel a response with no progress for this long; `0` disables |
+| `--link-deny-hosts-file` | `LINK_DENY_HOSTS_FILE` | none: no host denied | file of hosts whose links are refused (key `LINK_DENY_HOSTS` of ConfigMap `links`), re-read every 30s; `*` refuses every link; checked on every hop |
+| `--link-cache-file` | `LINK_CACHE_FILE` | none: the cache is on | file of the cache switch (key `cache` of ConfigMap `links`), re-read every 30s; `off` turns the piece cache off |
+| `--link-own-hosts` | `LINK_OWN_HOSTS` | none | our own hosts, comma-separated; a source or a redirect onto their sites (eTLD+1) is refused |
+| `--link-sources-allow-private` | `LINK_SOURCES_ALLOW_PRIVATE` | `false` | lets sources on private networks (RFC 1918, `fc00::/7`) be read; loopback, link-local and the other local classes stay refused |
 | probe, Prometheus, pprof, shutdown flags | as in common-services | `8081`, `8083`, `8082` | |
+
+Sources are read on ports 80 and 443 only, at public addresses (judged at
+connect, after name resolution), with at most 5 redirects, each hop checked.
+
+Start lines of the dependencies:
+
+```
+link deny hosts: off, LINK_DENY_HOSTS_FILE is not set
+link deny hosts: <path>, re-read every 30s
+link cache switch: off, LINK_CACHE_FILE is not set (the cache is on)
+link cache switch: <path>, re-read every 30s
+```
 
 ## Metrics
 
