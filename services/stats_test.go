@@ -2,6 +2,8 @@ package services
 
 import (
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -62,5 +64,75 @@ func TestSourceRateExact(t *testing.T) {
 	clk.Add(int64(time.Second))
 	if r := s.rate(e); r != 20 {
 		t.Fatalf("rate %d, want 100/5", r)
+	}
+}
+
+func TestCachedBytes(t *testing.T) {
+	quietLog(t)
+	data := fill(6 << 20) // chunk 0 of 4 MiB, chunk 1 of 2 MiB
+	s, dataDir, id, _ := seedOne(t, data)
+	l, err := s.lsm.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := linkDir(t, dataDir, id)
+	if got := s.cached(l); got != 0 {
+		t.Fatalf("no dir: %d", got)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatal("cached made the ID's dir")
+	}
+	if _, err := os.Stat(dir + ".touch"); !os.IsNotExist(err) {
+		t.Fatal("cached made the dir's .touch")
+	}
+	if rec := serve(s, linkReq(http.MethodGet, id, "b.mp4", "bytes=0-4194303")); rec.Code != 206 {
+		t.Fatalf("%d", rec.Code)
+	}
+	waitFetches(t, s)
+	if got := s.cached(l); got != 4<<20 {
+		t.Fatalf("chunk 0: %d", got)
+	}
+	readAll(t, s, id, data)
+	waitFetches(t, s) // a reader may finish before its chunk is renamed in
+	if got := s.cached(l); got != 6<<20 {
+		t.Fatalf("both chunks: %d", got)
+	}
+	ld := filepath.Join(dir, "link")
+	for _, name := range []string{"0badc0de.0", ".tmp-" + l.VK8 + ".1-x", l.VK8 + ".2", l.VK8 + ".-1", l.VK8 + ".18446744073709551615"} {
+		if err := os.WriteFile(filepath.Join(ld, name), make([]byte, 4<<20), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := s.cached(l); got != 6<<20 {
+		t.Fatalf("another version, a temp file or no chunk of the file counted: %d", got)
+	}
+	old := time.Now().Add(-25 * time.Hour)
+	if err := os.Chtimes(filepath.Join(ld, l.VK8+".1"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.cached(l); got != 4<<20 {
+		t.Fatalf("a chunk of 25 h counted: %d", got)
+	}
+	if err := os.Truncate(filepath.Join(ld, l.VK8+".0"), 100); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.cached(l); got != 0 {
+		t.Fatalf("a short chunk counted: %d", got)
+	}
+}
+
+func TestCachedOff(t *testing.T) {
+	quietLog(t)
+	data := fill(1000)
+	s, _, id, _ := seedOne(t, data)
+	readAll(t, s, id, data)
+	waitFetches(t, s)
+	l, _ := s.lsm.Get(id)
+	if got := s.cached(l); got != 1000 {
+		t.Fatalf("%d", got)
+	}
+	s.cache = cacheOff(t)
+	if got := s.cached(l); got != 0 {
+		t.Fatalf("the cache is off, nothing is read from disk: %d", got)
 	}
 }

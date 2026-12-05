@@ -1,5 +1,12 @@
 package services
 
+import (
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
 // rateWindow is how many whole seconds source.rate is the mean of.
 const rateWindow = 5
 
@@ -69,4 +76,37 @@ func (s *LinkSeeder) rate(e *linkStat) int64 {
 		}
 	}
 	return sum / rateWindow
+}
+
+// cached is the bytes of l's chunks on the node's disk a read would take:
+// of l's version, whole and fresh; 0 while the cache is off. It neither
+// makes, locks nor touches the dir, and counts no cache metric.
+func (s *LinkSeeder) cached(l *link) int64 {
+	if s.cache.Off() {
+		return 0
+	}
+	dir, err := GetDir(s.tom.p, l.ID)
+	if err != nil {
+		return 0
+	}
+	ents, err := os.ReadDir(filepath.Join(dir, "link"))
+	if err != nil {
+		return 0
+	}
+	var sum int64
+	for _, e := range ents {
+		num, ok := strings.CutPrefix(e.Name(), l.VK8+".")
+		if !ok {
+			continue
+		}
+		// Unsigned and 63 bits: no name reads as a negative chunk.
+		n, err := strconv.ParseUint(num, 10, 63)
+		if err != nil {
+			continue
+		}
+		if fi, err := e.Info(); err == nil && s.fresh(l, int64(n), fi) {
+			sum += chunkLen(l.Src.Size, int64(n))
+		}
+	}
+	return sum
 }
