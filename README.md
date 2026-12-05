@@ -92,8 +92,10 @@ the dir.
 - A session (`X-Session-ID`, else `X-Uid`, else one budget shared by every
   request without either) may have asked sources for at most 16 MiB more
   than it was sent. A new chunk download or exact read counts its length
-  when it starts; joining a running download, a read from disk, a refusal
-  of the source without a body, fp's tail and the check count nothing.
+  when it starts; joining a running download, a read from disk, fp's tail
+  and the check count nothing. A download refused before its answer passed
+  its checks (by the source, or by chunk 0's fp: its tail refused or cut,
+  another fp) counts only the bytes that came.
   Over the budget: `424 busy`, or a cut mid-stream. A budget that has not
   moved for an hour goes with the 10-minute sweep.
 - No readahead: a chunk is asked for only when a reader reaches it. Chunks

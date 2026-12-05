@@ -94,8 +94,8 @@ func (b *budgets) take(key string, n int64) bool {
 	return true
 }
 
-// refund gives back n bytes taken for a request the source refused without
-// a body.
+// refund gives back n bytes taken for a request that was refused before
+// they came.
 func (b *budgets) refund(key string, n int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

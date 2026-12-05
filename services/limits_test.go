@@ -372,6 +372,27 @@ func TestSessionBudget(t *testing.T) {
 			}
 		}
 	})
+	// Chunk 0 refused by its fp tail, with no slot left on the site, cost
+	// only the head that came: once slots are free the session reads.
+	t.Run("fp tail busy", func(t *testing.T) {
+		const size = chunkSize + 1000
+		id, desc := mkGen(t, srcURL, size)
+		s, _, _ := newTestSeeder(t, map[string]http.Handler{"files.example.org:80": &genSource{size: size}}, map[string][]byte{id: desc})
+		s.src.slots = newSlots(64, 1) // the head holds the site's one slot
+		for i := range 5 {
+			isBusy(t, fmt.Sprintf("read %d on a full site", i+1), read(s, id, "F", "bytes=0-"))
+		}
+		s.budgets.mu.Lock()
+		rx := s.budgets.m["F"].rx
+		s.budgets.mu.Unlock()
+		if head, _ := fpEdges(size); rx != 5*head {
+			t.Fatalf("session F asked sources for %d bytes, want 5 heads of %d", rx, head)
+		}
+		s.src.slots = newSlots(64, hostSlots)
+		if rec := read(s, id, "F", "bytes=0-"); rec.Code != 206 || rec.Body.Len() != size {
+			t.Fatalf("read once slots are free: %d %q, %d bytes; want 206, %d", rec.Code, rec.Header().Get("X-Link-Error"), rec.Body.Len(), size)
+		}
+	})
 }
 
 func TestNoReadahead(t *testing.T) {

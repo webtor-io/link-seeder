@@ -107,9 +107,6 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 	defer f.cancel()
 	start := f.n * chunkSize
 	resp, class := f.s.src.fetch(ctx, l.Src, start, start+f.size-1)
-	if class != "" {
-		f.s.budgets.refund(f.session, f.size) // no byte came
-	}
 	keep := f.keep
 	var got int64
 	var err error
@@ -124,6 +121,11 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 				class = classUnreachable
 			}
 		}
+	}
+	if class != "" {
+		// Refused before ready, by the source or by chunk 0's fp: got bytes
+		// came, the rest of the chunk goes back to the session.
+		f.s.budgets.refund(f.session, f.size-got)
 	}
 	f.s.answered(l.ID, f.dir, class)
 	if class == "" {
