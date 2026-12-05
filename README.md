@@ -82,9 +82,10 @@ the dir.
 
 - Requests to sources: at most 64 open on a pod, at most 16 of them to one
   site (eTLD+1 of the hop, compared as `LINK_DENY_HOSTS` compares hosts).
-  Chunk downloads, exact reads, fp's tail and the 60 s check all take a
-  slot before the request and hold it until the body is closed; a redirect
-  onto another site trades it for one of that site. No slot free: `424
+  Chunk downloads, exact reads and the 60 s check all take a slot before
+  the request and hold it until the body is closed; a redirect onto another
+  site trades it for one of that site. fp's tail takes none: it runs under
+  the slot of its chunk 0, which waits for it. No slot free: `424
   busy` before the first byte, a cut mid-stream. Nothing waits for a slot.
 - A chunk download or an exact read lasts at most 30 s from its start:
   until the source's answer passed its checks that is `424 unreachable`,

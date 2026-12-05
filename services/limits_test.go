@@ -372,15 +372,25 @@ func TestSessionBudget(t *testing.T) {
 			}
 		}
 	})
-	// Chunk 0 refused by its fp tail, with no slot left on the site, cost
-	// only the head that came: once slots are free the session reads.
-	t.Run("fp tail busy", func(t *testing.T) {
+	// Chunk 0 refused by its fp tail (429) cost only the head that came: once
+	// the source answers it, the session reads.
+	t.Run("fp tail refused", func(t *testing.T) {
 		const size = chunkSize + 1000
 		id, desc := mkGen(t, srcURL, size)
-		s, _, _ := newTestSeeder(t, map[string]http.Handler{"files.example.org:80": &genSource{size: size}}, map[string][]byte{id: desc})
-		s.src.slots = newSlots(64, 1) // the head holds the site's one slot
+		gen := &genSource{size: size}
+		var refuse atomic.Bool
+		refuse.Store(true)
+		_, tailFrom := fpEdges(size)
+		src := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if refuse.Load() && r.Header.Get("Range") == fmt.Sprintf("bytes=%d-%d", tailFrom, size-1) {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			gen.ServeHTTP(w, r)
+		})
+		s, _, _ := newTestSeeder(t, map[string]http.Handler{"files.example.org:80": src}, map[string][]byte{id: desc})
 		for i := range 5 {
-			isBusy(t, fmt.Sprintf("read %d on a full site", i+1), read(s, id, "F", "bytes=0-"))
+			isBusy(t, fmt.Sprintf("read %d, tail refused", i+1), read(s, id, "F", "bytes=0-"))
 		}
 		s.budgets.mu.Lock()
 		rx := s.budgets.m["F"].rx
@@ -388,9 +398,9 @@ func TestSessionBudget(t *testing.T) {
 		if head, _ := fpEdges(size); rx != 5*head {
 			t.Fatalf("session F asked sources for %d bytes, want 5 heads of %d", rx, head)
 		}
-		s.src.slots = newSlots(64, hostSlots)
+		refuse.Store(false)
 		if rec := read(s, id, "F", "bytes=0-"); rec.Code != 206 || rec.Body.Len() != size {
-			t.Fatalf("read once slots are free: %d %q, %d bytes; want 206, %d", rec.Code, rec.Header().Get("X-Link-Error"), rec.Body.Len(), size)
+			t.Fatalf("read once the tail is answered: %d %q, %d bytes; want 206, %d", rec.Code, rec.Header().Get("X-Link-Error"), rec.Body.Len(), size)
 		}
 	})
 }
@@ -520,10 +530,6 @@ func TestSlowClientsHeap(t *testing.T) {
 			defer wg.Done()
 			s.ServeHTTP(w, r)
 		}()
-		if k == 0 {
-			// Chunk 0's fp tail holds a slot of its own until its edges are in.
-			waitStalled(t, w, 30*time.Second)
-		}
 	}
 	for k, w := range ws {
 		waitStalled(t, w, 30*time.Second)
@@ -557,4 +563,53 @@ func TestSlowClientsHeap(t *testing.T) {
 		t.Fatalf("HeapInuse %d MiB with %d slow clients, want < 256", m.HeapInuse>>20, clients)
 	}
 	t.Logf("HeapInuse %d MiB with %d slow clients", m.HeapInuse>>20, clients)
+}
+
+// 16 cold reads of chunk 0 on one site, each file longer than a chunk: fp's
+// tail runs under its chunk's slot, so none is refused busy.
+func TestTailUsesChunkSlot(t *testing.T) {
+	quietLog(t)
+	const size = chunkSize + 1000
+	data := fill(size)
+	var heads atomic.Int64
+	all := make(chan struct{})
+	full := &mediaSource{content: data}
+	src := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != fmt.Sprintf("bytes=0-%d", chunkSize-1) {
+			full.ServeHTTP(w, r)
+			return
+		}
+		if heads.Add(1) == hostSlots {
+			close(all)
+		}
+		select { // every head holds its slot until all 16 are in
+		case <-all:
+		case <-time.After(2 * time.Second):
+		}
+		full.ServeHTTP(w, r)
+	})
+	descs := map[string][]byte{}
+	var ids []string
+	for i := range hostSlots {
+		id, desc := mkLink(t, fmt.Sprintf("http://files.example.org/%d.mp4", i), "b.mp4", "video/mp4", data, srcETag, "")
+		ids, descs[id] = append(ids, id), desc
+	}
+	s, _, _ := newTestSeeder(t, map[string]http.Handler{"files.example.org:80": src}, descs)
+	var wg sync.WaitGroup
+	recs := make([]*httptest.ResponseRecorder, len(ids))
+	for i, id := range ids {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := linkReq(http.MethodGet, id, "b.mp4", fmt.Sprintf("bytes=0-%d", chunkSize-1))
+			r.Header.Set("X-Session-ID", strconv.Itoa(i)) // a budget each
+			recs[i] = serve(s, r)
+		}()
+	}
+	wg.Wait()
+	for i, rec := range recs {
+		if rec.Code != 206 || rec.Body.Len() != chunkSize {
+			t.Errorf("read %d: %d %q, %d bytes; want 206", i+1, rec.Code, rec.Header().Get("X-Link-Error"), rec.Body.Len())
+		}
+	}
 }
