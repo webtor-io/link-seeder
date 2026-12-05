@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
@@ -275,11 +276,19 @@ func TestSixtyFourSlowSources(t *testing.T) {
 	if got != 64 {
 		t.Fatalf("%d slow reads answered, want 64", got)
 	}
+	// A download whose reader read its range closes its body as it ends,
+	// after the response: the slots come back within a moment.
 	sl := s.src.slots
-	sl.mu.Lock()
-	defer sl.mu.Unlock()
-	if sl.used != 0 || len(sl.bySite) != 0 {
-		t.Fatalf("slots held after every body was closed: %d, %v", sl.used, sl.bySite)
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		sl.mu.Lock()
+		used, bySite := sl.used, maps.Clone(sl.bySite)
+		sl.mu.Unlock()
+		if used == 0 && len(bySite) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("slots held after every body was closed: %d, %v", used, bySite)
+		}
 	}
 }
 
