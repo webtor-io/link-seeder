@@ -207,7 +207,12 @@ func (c *sourceClient) checkHop(u *url.URL) string {
 // busy. kind is what the request is for (chunk, exact, check or tail): it is
 // counted with its outcome.
 func (c *sourceClient) fetch(ctx context.Context, kind string, src source, start, end int64) (resp *http.Response, class string) {
-	defer func() { mt.upstream.WithLabelValues(kind, upstreamOutcome(class)).Inc() }()
+	gone := false // the reader left: unreachable to the caller, yet no failure of the source
+	defer func() {
+		if !gone {
+			mt.upstream.WithLabelValues(kind, upstreamOutcome(class)).Inc()
+		}
+	}()
 	u, err := url.Parse(src.URL)
 	if err != nil {
 		return nil, c.refuse("", 0, classRefused, nil) // err carries the address
@@ -246,6 +251,9 @@ func (c *sourceClient) fetch(ctx context.Context, kind string, src source, start
 			mt.ttfb.Observe(time.Since(began).Seconds())
 		} else {
 			class = classUnreachable
+			if gone = errors.Is(ctx.Err(), context.Canceled); gone {
+				return nil, class
+			}
 			if errors.Is(err, errSourceAddress) {
 				class = classRefused
 			}

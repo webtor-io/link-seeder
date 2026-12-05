@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/urfave/cli"
 	"github.com/webtor-io/torrent-store/links"
@@ -468,6 +469,48 @@ func TestStatusOf(t *testing.T) {
 	} {
 		if got := statusOf(class); got != want {
 			t.Errorf("statusOf(%q) = %d, want %d", class, got, want)
+		}
+	}
+}
+
+// A read whose client left is not a source failure: no Warn line, no
+// unreachable count. A deadline is one.
+func TestFetchClientGone(t *testing.T) {
+	quietLog(t)
+	hook := logtest.NewGlobal()
+	defer hook.Reset()
+	arrived := make(chan struct{}, 2)
+	mute := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		arrived <- struct{}{}
+		<-r.Context().Done()
+	})
+	srv := httptest.NewServer(mute)
+	defer srv.Close()
+	var dialed []string
+	var mu sync.Mutex
+	c := newSourceClient(nil, nil, false, routedDial(map[string]string{"files.example.org:80": srv.Listener.Addr().String()}, &dialed, &mu))
+	src := source{URL: srcURL, Size: int64(len(srcData)), ETag: srcETag}
+	for _, gone := range []bool{true, false} {
+		hook.Reset()
+		before := series(t, prometheus.DefaultGatherer)
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		go func() {
+			<-arrived
+			if gone {
+				cancel()
+			}
+		}()
+		_, class := c.fetch(ctx, "exact", src, 0, 0)
+		cancel()
+		warns := 0
+		for _, e := range hook.AllEntries() {
+			if e.Message == "refused a link source read" {
+				warns++
+			}
+		}
+		unreachable := delta(t, before)["link_seeder_upstream_requests_total{kind=exact,outcome=unreachable}"]
+		if class != classUnreachable || gone && (warns != 0 || unreachable != 0) || !gone && (warns != 1 || unreachable != 1) {
+			t.Fatalf("client gone %v: class %q, %d Warn lines, unreachable +%v", gone, class, warns, unreachable)
 		}
 	}
 }
