@@ -12,8 +12,13 @@ import (
 // created or touched first, so a dir never exists without one; then
 // <dir>/link, then <dir>/.lock, which the cleaner takes exclusive to drop the
 // dir. It touches the file itself, not through TouchMap's 30 s cache: a cache
-// hit must not skip the first touch of a dir.
+// hit must not skip the first touch of a dir. The data dir itself is made
+// too: a DATA_DIR without a shard glob (the self-hosted image's /data) exists
+// only once the torrent seeder has written to it.
 func prepareDir(dir string) error {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return err
+	}
 	f, err := os.OpenFile(dir+".touch", os.O_WRONLY|os.O_CREATE, 0o644)
 	if err != nil {
 		return err

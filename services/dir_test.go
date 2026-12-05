@@ -25,6 +25,20 @@ func TestPrepareDirOrder(t *testing.T) {
 			t.Errorf(".lock: %v", err)
 		}
 	})
+	// DATA_DIR without a shard glob (the self-hosted image's /data) need not
+	// exist yet: the torrent seeder makes it on its first write.
+	t.Run("data dir missing", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "data", lsID)
+		if err := prepareDir(dir); err != nil {
+			t.Fatal(err)
+		}
+		if fi, err := os.Stat(dir + ".touch"); err != nil || !fi.Mode().IsRegular() {
+			t.Errorf(".touch: %v", err)
+		}
+		if fi, err := os.Stat(filepath.Join(dir, ".lock")); err != nil || !fi.Mode().IsRegular() {
+			t.Errorf(".lock: %v", err)
+		}
+	})
 	t.Run("again touches", func(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), lsID)
 		if err := prepareDir(dir); err != nil {
