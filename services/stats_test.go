@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -82,7 +84,7 @@ func TestSourceRateExact(t *testing.T) {
 	}
 }
 
-func TestCachedBytes(t *testing.T) {
+func TestCachedChunks(t *testing.T) {
 	quietLog(t)
 	data := fill(6 << 20) // chunk 0 of 4 MiB, chunk 1 of 2 MiB
 	s, dataDir, id, _ := seedOne(t, data)
@@ -91,8 +93,8 @@ func TestCachedBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := linkDir(t, dataDir, id)
-	if got := s.cached(l); got != 0 {
-		t.Fatalf("no dir: %d", got)
+	if n, got := s.cached(l); n != 0 || got != "00" {
+		t.Fatalf("no dir: %d %q", n, got)
 	}
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatal("cached made the ID's dir")
@@ -104,13 +106,13 @@ func TestCachedBytes(t *testing.T) {
 		t.Fatalf("%d", rec.Code)
 	}
 	waitFetches(t, s)
-	if got := s.cached(l); got != 4<<20 {
-		t.Fatalf("chunk 0: %d", got)
+	if n, got := s.cached(l); n != 4<<20 || got != "10" {
+		t.Fatalf("chunk 0: %d %q", n, got)
 	}
 	readAll(t, s, id, data)
 	waitFetches(t, s) // a reader may finish before its chunk is renamed in
-	if got := s.cached(l); got != 6<<20 {
-		t.Fatalf("both chunks: %d", got)
+	if n, got := s.cached(l); n != 6<<20 || got != "11" {
+		t.Fatalf("both chunks: %d %q", n, got)
 	}
 	ld := filepath.Join(dir, "link")
 	for _, name := range []string{"0badc0de.0", ".tmp-" + l.VK8 + ".1-x", l.VK8 + ".2", l.VK8 + ".-1", l.VK8 + ".18446744073709551615"} {
@@ -118,21 +120,67 @@ func TestCachedBytes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := s.cached(l); got != 6<<20 {
-		t.Fatalf("another version, a temp file or no chunk of the file counted: %d", got)
+	if n, got := s.cached(l); n != 6<<20 || got != "11" {
+		t.Fatalf("another version, a temp file or no chunk of the file counted: %d %q", n, got)
 	}
 	old := time.Now().Add(-25 * time.Hour)
 	if err := os.Chtimes(filepath.Join(ld, l.VK8+".1"), old, old); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.cached(l); got != 4<<20 {
-		t.Fatalf("a chunk of 25 h counted: %d", got)
+	if n, got := s.cached(l); n != 4<<20 || got != "10" {
+		t.Fatalf("a chunk of 25 h counted: %d %q", n, got)
 	}
 	if err := os.Truncate(filepath.Join(ld, l.VK8+".0"), 100); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.cached(l); got != 0 {
-		t.Fatalf("a short chunk counted: %d", got)
+	if n, got := s.cached(l); n != 0 || got != "00" {
+		t.Fatalf("a short chunk counted: %d %q", n, got)
+	}
+}
+
+// A chunk past the end is not the file's, though its length is: an empty one
+// after a file of whole chunks.
+func TestCachedPastTheEnd(t *testing.T) {
+	quietLog(t)
+	data := fill(chunkSize)
+	s, dataDir, id, _ := seedOne(t, data)
+	readAll(t, s, id, data)
+	waitFetches(t, s)
+	l, _ := s.lsm.Get(id)
+	if err := os.WriteFile(filepath.Join(linkDir(t, dataDir, id), "link", chunkName(l.VK8, 1)), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if n, got := s.cached(l); n != chunkSize || got != "1" {
+		t.Fatalf("%d %q", n, got)
+	}
+}
+
+// The source names the size: past maxPieces chunks there are none to send,
+// though completed counts them, and no size makes a bitmap of its own length.
+func TestCachedChunksCap(t *testing.T) {
+	quietLog(t)
+	data := fill(1000)
+	s, dataDir, id, _ := seedOne(t, data)
+	readAll(t, s, id, data)
+	waitFetches(t, s)
+	l, _ := s.lsm.Get(id)
+	// Chunk 0 as a file of 4 MiB or more has it.
+	if err := os.WriteFile(filepath.Join(linkDir(t, dataDir, id), "link", chunkName(l.VK8, 0)), make([]byte, chunkSize), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		size int64
+		n    int
+	}{{maxPieces * chunkSize, maxPieces}, {maxPieces*chunkSize + 1, 0}, {math.MaxInt64, 0}} {
+		big := *l
+		big.Src.Size = c.size
+		sum, got := s.cached(&big)
+		if len(got) != c.n || strings.Count(got, "1") != min(c.n, 1) || sum != chunkSize {
+			t.Fatalf("size %d: %d bytes, %d chunks, %d complete; want 4 MiB, %d, %d", c.size, sum, len(got), strings.Count(got, "1"), c.n, min(c.n, 1))
+		}
+		if got := noChunks(c.size); len(got) != c.n {
+			t.Fatalf("size %d, the store refusing: %d chunks, want %d", c.size, len(got), c.n)
+		}
 	}
 }
 
@@ -143,12 +191,12 @@ func TestCachedOff(t *testing.T) {
 	readAll(t, s, id, data)
 	waitFetches(t, s)
 	l, _ := s.lsm.Get(id)
-	if got := s.cached(l); got != 1000 {
-		t.Fatalf("%d", got)
+	if n, got := s.cached(l); n != 1000 || got != "1" {
+		t.Fatalf("%d %q", n, got)
 	}
 	s.cache = cacheOff(t)
-	if got := s.cached(l); got != 0 {
-		t.Fatalf("the cache is off, nothing is read from disk: %d", got)
+	if n, got := s.cached(l); n != 0 || got != "0" {
+		t.Fatalf("the cache is off, nothing is read from disk: %d %q", n, got)
 	}
 }
 
@@ -162,7 +210,7 @@ func TestStatsFrame(t *testing.T) {
 	defer s.closeStat(id)
 	first := s.frameOf(e)
 	s.checks.Wait() // the check it started answers at t0
-	if want := (statFrame{Total: 6 << 20, Status: 1, Source: sourceStat{Host: "files.example.org"}}); first != want {
+	if want := (statFrame{Total: 6 << 20, Status: 1, Source: sourceStat{Host: "files.example.org"}, chunks: "00"}); first != want {
 		t.Fatalf("first frame %+v, want %+v", first, want)
 	}
 	readAll(t, s, id, data)
@@ -172,7 +220,7 @@ func TestStatsFrame(t *testing.T) {
 	}
 	clk.Add(int64(time.Second))
 	want := statFrame{Total: 6 << 20, Completed: 6 << 20, Status: 1, Source: sourceStat{
-		Host: "files.example.org", State: "ok", Rate: 6 << 20 / 5, CheckedAt: t0.Unix()}}
+		Host: "files.example.org", State: "ok", Rate: 6 << 20 / 5, CheckedAt: t0.Unix()}, chunks: "11"}
 	if f := s.frameOf(e); f != want {
 		t.Fatalf("after the read %+v, want %+v", f, want)
 	}
@@ -258,8 +306,8 @@ func TestStatsBanWhileOpen(t *testing.T) {
 	s.lsm.Drop(id) // the descriptor's TTL in lsm runs out
 	clk.Add(int64(time.Second))
 	f := s.frameOf(e)
-	if f.Source.State != classBlocked || f.Source.Host != "files.example.org" || f.Total != 6<<20 || f.Completed != 0 {
-		t.Fatalf("after the ban %+v, want blocked, host and size kept, 0 in cache", f)
+	if f.Source.State != classBlocked || f.Source.Host != "files.example.org" || f.Total != 6<<20 || f.Completed != 0 || f.chunks != "00" {
+		t.Fatalf("after the ban %+v, want blocked, host and size kept, 0 in cache, no chunk", f)
 	}
 	n := len(src.seen())
 	tick(s, clk, e, confirmEvery)
@@ -558,11 +606,18 @@ func nextNamed(t *testing.T, ch <-chan event, name string) event {
 // nextFrame is the next statupdate's frame.
 func nextFrame(t *testing.T, ch <-chan event) statFrame {
 	t.Helper()
-	var f statFrame
-	if err := json.Unmarshal([]byte(nextNamed(t, ch, "statupdate").data), &f); err != nil {
+	f, _ := nextPieces(t, ch)
+	return f
+}
+
+// nextPieces is the next statupdate's frame and its pieces.
+func nextPieces(t *testing.T, ch <-chan event) (statFrame, []piece) {
+	t.Helper()
+	var m statMsg
+	if err := json.Unmarshal([]byte(nextNamed(t, ch, "statupdate").data), &m); err != nil {
 		t.Fatal(err)
 	}
-	return f
+	return m.statFrame, m.Pieces
 }
 
 func TestStatsStream(t *testing.T) {
@@ -587,7 +642,7 @@ func TestStatsStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	src, _ := m["source"].(map[string]any)
-	if k := slices.Sorted(maps.Keys(m)); !slices.Equal(k, []string{"completed", "leechers", "live", "peers", "seeders", "source", "status", "total"}) {
+	if k := slices.Sorted(maps.Keys(m)); !slices.Equal(k, []string{"completed", "leechers", "live", "peers", "pieces", "seeders", "source", "status", "total"}) {
 		t.Errorf("keys %v", k)
 	}
 	if k := slices.Sorted(maps.Keys(src)); !slices.Equal(k, []string{"checked_at", "host", "rate", "state"}) {
@@ -595,6 +650,9 @@ func TestStatsStream(t *testing.T) {
 	}
 	if m["live"] != false || m["status"] != 1.0 || m["total"] != 1000.0 || m["peers"] != 0.0 || src["host"] != "files.example.org" {
 		t.Errorf("frame %s", ev.data)
+	}
+	if !strings.Contains(ev.data, `"pieces":[{"position":0,"complete":false,"priority":0}]`) {
+		t.Errorf("pieces not in the seeder's form: %s", ev.data)
 	}
 }
 
@@ -722,5 +780,148 @@ func TestStatsReleasesEntry(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("%d entries 5 s after the streams closed: their checks would go on", n)
 		}
+	}
+}
+
+// piecesSize is a file of three chunks: 0 and 1 of 4 MiB, 2 of 1 MiB.
+const piecesSize = 9 << 20
+
+// readChunk reads the first MiB of chunk n of link id, over exactMax: the
+// chunk is fetched; and waits for it to be renamed in.
+func readChunk(t *testing.T, s *LinkSeeder, id string, n int64) {
+	t.Helper()
+	rng := fmt.Sprintf("bytes=%d-%d", n*chunkSize, n*chunkSize+1<<20-1)
+	if rec := serve(s, linkReq(http.MethodGet, id, "b.mp4", rng)); rec.Code != 206 {
+		t.Fatalf("%s: %d", rng, rec.Code)
+	}
+	waitFetches(t, s)
+}
+
+// The first frame of a stream lists every chunk of the file, cached or not.
+func TestStatsPiecesFirstFrame(t *testing.T) {
+	quietLog(t)
+	s, _, id, _ := seedOne(t, fill(piecesSize))
+	readChunk(t, s, id, 0)
+	readChunk(t, s, id, 2)
+	s.statsTick = time.Hour // the first frame does not wait for a tick
+	_, ch := openStats(t, s, id)
+	f, ps := nextPieces(t, ch)
+	if want := []piece{{0, true, 0}, {1, false, 0}, {2, true, 0}}; !slices.Equal(ps, want) {
+		t.Fatalf("pieces %v, want %v", ps, want)
+	}
+	if f.Completed != 5<<20 {
+		t.Fatalf("completed %d, want the bytes of chunks 0 and 2", f.Completed)
+	}
+}
+
+// After the first frame: only the chunks that changed, an evicted one as
+// complete:false.
+func TestStatsPiecesDiff(t *testing.T) {
+	quietLog(t)
+	s, dataDir, id, _ := seedOne(t, fill(piecesSize))
+	s.statsTick = 10 * time.Millisecond
+	clk := testClock(s)
+	_, ch := openStats(t, s, id)
+	if _, ps := nextPieces(t, ch); len(ps) != 3 {
+		t.Fatalf("first frame %v, want 3 pieces", ps)
+	}
+	s.checks.Wait()
+	readChunk(t, s, id, 1)
+	clk.Add(int64(time.Second))
+	f, ps := nextPieces(t, ch)
+	if want := []piece{{1, true, 0}}; !slices.Equal(ps, want) || f.Completed != 4<<20 {
+		t.Fatalf("after chunk 1 landed %v, completed %d; want %v, 4 MiB", ps, f.Completed, want)
+	}
+	if err := os.Remove(filepath.Join(linkDir(t, dataDir, id), "link", chunkName(vk8(t, s, id), 1))); err != nil {
+		t.Fatal(err)
+	}
+	clk.Add(int64(time.Second))
+	f, ps = nextPieces(t, ch)
+	if want := []piece{{1, false, 0}}; !slices.Equal(ps, want) || f.Completed != 0 {
+		t.Fatalf("after chunk 1 went %v, completed %d; want %v, 0", ps, f.Completed, want)
+	}
+}
+
+// A frame whose only change is the pieces goes out: chunk 0 gone and chunk 1
+// of the same length come in one second, completed stays.
+func TestStatsPiecesOnlyChange(t *testing.T) {
+	quietLog(t)
+	s, dataDir, id, _ := seedOne(t, fill(12<<20))
+	readChunk(t, s, id, 0) // its answer is fresh: the stream checks nothing
+	s.statsTick = 10 * time.Millisecond
+	clk := testClock(s)
+	_, ch := openStats(t, s, id)
+	first, ps := nextPieces(t, ch)
+	if want := []piece{{0, true, 0}, {1, false, 0}, {2, false, 0}}; !slices.Equal(ps, want) {
+		t.Fatalf("first frame %v, want %v", ps, want)
+	}
+	ld, v := filepath.Join(linkDir(t, dataDir, id), "link"), vk8(t, s, id)
+	if err := os.Rename(filepath.Join(ld, chunkName(v, 0)), filepath.Join(ld, chunkName(v, 1))); err != nil {
+		t.Fatal(err)
+	}
+	clk.Add(int64(time.Second))
+	f, ps := nextPieces(t, ch)
+	if want := []piece{{0, false, 0}, {1, true, 0}}; !slices.Equal(ps, want) || f != first {
+		t.Fatalf("%+v %v, want %+v and %v", f, ps, first, want)
+	}
+}
+
+// Each stream of an ID gets its own first full list and its own diffs, though
+// they share the ID's frame.
+func TestStatsPiecesPerStream(t *testing.T) {
+	quietLog(t)
+	s, dataDir, id, _ := seedOne(t, fill(piecesSize))
+	s.statsTick = 10 * time.Millisecond
+	clk := testClock(s)
+	_, a := openStats(t, s, id)
+	if _, ps := nextPieces(t, a); len(ps) != 3 {
+		t.Fatalf("a's first frame %v", ps)
+	}
+	s.checks.Wait()
+	readChunk(t, s, id, 0)
+	clk.Add(int64(time.Second))
+	if _, ps := nextPieces(t, a); !slices.Equal(ps, []piece{{0, true, 0}}) {
+		t.Fatalf("a after chunk 0 landed %v", ps)
+	}
+	_, b := openStats(t, s, id)
+	if _, ps := nextPieces(t, b); !slices.Equal(ps, []piece{{0, true, 0}, {1, false, 0}, {2, false, 0}}) {
+		t.Fatalf("b's first frame %v, want every chunk", ps)
+	}
+	if err := os.Remove(filepath.Join(linkDir(t, dataDir, id), "link", chunkName(vk8(t, s, id), 0))); err != nil {
+		t.Fatal(err)
+	}
+	clk.Add(int64(time.Second))
+	for name, ch := range map[string]<-chan event{"a": a, "b": b} {
+		if _, ps := nextPieces(t, ch); !slices.Equal(ps, []piece{{0, false, 0}}) {
+			t.Fatalf("%s after chunk 0 went %v", name, ps)
+		}
+	}
+}
+
+// A stream that misses a computation of the ID's frame (another stream's
+// came twice between two of its own) still gets the chunks that changed since
+// its own last frame, not since the frame before the last computation.
+func TestStatsPiecesMissedComputation(t *testing.T) {
+	quietLog(t)
+	s, _, id, _ := seedOne(t, fill(piecesSize))
+	// a's next tick comes after the test's two computations below, and 0.5 s
+	// before nextPieces gives up on it.
+	s.statsTick = 1500 * time.Millisecond
+	clk := testClock(s)
+	_, a := openStats(t, s, id)
+	if _, ps := nextPieces(t, a); len(ps) != 3 {
+		t.Fatalf("a's first frame %v", ps)
+	}
+	s.checks.Wait()
+	e := s.openStat(id)
+	defer s.closeStat(id)
+	readChunk(t, s, id, 1)
+	clk.Add(int64(time.Second))
+	s.frameOf(e) // chunk 1 lands in the ID's frame
+	clk.Add(int64(time.Second))
+	s.frameOf(e) // nothing new in the chunks
+	f, ps := nextPieces(t, a)
+	if want := []piece{{1, true, 0}}; !slices.Equal(ps, want) {
+		t.Fatalf("a after a missed computation %v (completed %d), want %v", ps, f.Completed, want)
 	}
 }

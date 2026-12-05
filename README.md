@@ -138,7 +138,7 @@ the dir and every chunk download.
 
 `GET ?stats` of a link ID answers `200 text/event-stream`, never `404`.
 Each frame is `event: statupdate` and a `data:` line of
-`{"total","completed","peers":0,"seeders":0,"leechers":0,"status","live":false,"source":{"host","state","rate","checked_at"}}`,
+`{"total","completed","peers":0,"seeders":0,"leechers":0,"status","live":false,"source":{"host","state","rate","checked_at"},"pieces":[{"position","complete","priority":0}]}`,
 all fields always present. `live` is `false` in every frame; `status` is `1`,
 and `3` only in the one frame sent when the pod stops.
 
@@ -151,8 +151,21 @@ and `3` only in the one frame sent when the pod stops.
   bytes/s read from the source on this pod, the mean of the last 5 whole
   seconds; `checked_at` is the unix second of the source's last answer (0
   for none).
+- `pieces` are the file's 4 MiB chunks in the seeder's form (positions from
+  0, `priority` always 0), `complete` by the same rules as `completed`, which
+  is the bytes of the complete ones. The first frame of a stream lists every
+  chunk, complete or not; each later frame only the chunks whose state
+  changed since that stream's last frame, an evicted chunk as
+  `complete:false`, and `null` when none did. While the store refuses every
+  chunk is `complete:false`; before it has given a descriptor there are
+  none. The first frame is ~48 bytes a chunk: ~616 KB for a 50 GiB file
+  (12 800 chunks), ~3.2 MB at the cap, 65 536 chunks (256 GiB). The size
+  is the source's word, so a larger file has no pieces at all (`null` in
+  every frame; web-ui draws its divider), and `completed` still counts its
+  chunks.
 - A frame is computed once a second per ID, shared by all its streams, and
-  sent at the start, then only when a field changed. `event: ping` every
+  sent at the start, then only when a field or a chunk's state changed; each
+  stream diffs the chunks against its own last frame. `event: ping` every
   10 s. A stream ends when the client leaves, after 30 minutes, or at
   shutdown (`CloseStats`, before the server drains). At 100% it goes on.
 - The store's verdict comes first. A refusal (banned, denied host, no entry,
