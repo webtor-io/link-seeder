@@ -78,9 +78,11 @@ func TestExactRanges(t *testing.T) {
 			if seen := src.seen(); !slices.Equal(seen, []string{c.want}) {
 				t.Fatalf("source saw %q, want %q", seen, c.want)
 			}
-			// No file under <dataDir>/*/*/link, nor a shard or an orphan .touch.
-			if ents, _ := os.ReadDir(dataDir); len(ents) != 0 {
-				t.Fatalf("an exact read made %d entries in DATA_DIR", len(ents))
+			// No link dir and no orphan .touch in any shard. GetDir may make
+			// the first shard, as the seeder's does, to look for a chunk on
+			// disk.
+			if ents, _ := filepath.Glob(filepath.Join(dataDir, "*", "*")); len(ents) != 0 {
+				t.Fatalf("an exact read made %q", ents)
 			}
 		})
 	}
@@ -128,16 +130,31 @@ func TestUnsatisfiable(t *testing.T) {
 	}
 }
 
+// chunkRanges is the Range of each request of chunkSize bytes: a chunk's,
+// not an exact read's or the tail of fp.
+func chunkRanges(seen []string) []string {
+	var out []string
+	for _, r := range seen {
+		var start, end int64
+		if _, err := fmt.Sscanf(r, "bytes=%d-%d", &start, &end); err == nil && end-start+1 == chunkSize {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// Streaming through temp files, with the cache off: nothing stays on disk.
 func TestOpenRangeStreams(t *testing.T) {
 	quietLog(t)
-	data := fill(10 << 20)
+	data := fill(12 << 20)
 	s, dataDir, id, src := seedOne(t, data)
+	s.cache = cacheOff(t)
 	rec := serve(s, linkReq(http.MethodGet, id, "b.mp4", "bytes=1000-"))
 	if rec.Code != 206 || !bytes.Equal(rec.Body.Bytes(), data[1000:]) {
 		t.Fatalf("%d, %d bytes", rec.Code, rec.Body.Len())
 	}
-	want := []string{"bytes=0-4194303", "bytes=4194304-8388607", "bytes=8388608-10485759"}
-	if seen := src.seen(); !slices.Equal(seen, want) {
+	want := []string{"bytes=0-4194303", "bytes=4194304-8388607", "bytes=8388608-12582911"}
+	if seen := chunkRanges(src.seen()); !slices.Equal(seen, want) {
 		t.Fatalf("source saw %q", seen)
 	}
 	dir, err := GetDir(filepath.Join(dataDir, testShards), id)
@@ -236,6 +253,7 @@ func TestMidStreamCut(t *testing.T) {
 			defer hook.Reset()
 			s, dataDir, _ := newTestSeeder(t, map[string]http.Handler{"files.example.org:80": cutInChunk1(data, abort)},
 				map[string][]byte{id: desc})
+			s.cache = cacheOff(t) // chunk 0 stays off the disk: no file at all is left
 			srv := httptest.NewServer(s)
 			defer srv.Close()
 			req, _ := http.NewRequest(http.MethodGet, srv.URL+"/"+id+"/b.mp4", nil)

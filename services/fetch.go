@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -33,15 +34,17 @@ var errChunkRefused = errors.New("link chunk refused by its source")
 // chunkFetch is the one download of chunk n of a link on this pod. It writes
 // a temp file; its readers read the file as it grows. It runs on its own
 // context, so a reader that leaves does not cut the others, and it is
-// cancelled when the last reader leaves.
+// cancelled when the last reader leaves. Complete, the temp file becomes the
+// chunk if kept, else it is removed; its readers read on through the fd.
 type chunkFetch struct {
 	s        *LinkSeeder
 	key      string
 	n        int64
 	size     int64 // bytes of the chunk
 	file     *os.File
+	keep     string // the chunk's path the complete file is renamed to; "": not kept
 	cancel   context.CancelFunc
-	finished chan struct{} // closed once the download is over and the temp file removed
+	finished chan struct{} // closed once the download is over and the temp file renamed or removed
 	readers  int           // under s.mu
 
 	mu      sync.Mutex
@@ -53,9 +56,9 @@ type chunkFetch struct {
 	done    bool
 }
 
-// join is the download of chunk n of l, started if none runs; the caller
-// is one more reader and must leave.
-func (s *LinkSeeder) join(l *link, dir string, n int64) (*chunkFetch, error) {
+// join is the download of chunk n of l, started for r if none runs; the
+// caller is one more reader and must leave.
+func (s *LinkSeeder) join(l *link, r *http.Request, dir string, n int64) (*chunkFetch, error) {
 	key := l.ID + "." + strconv.FormatInt(n, 10)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -63,17 +66,23 @@ func (s *LinkSeeder) join(l *link, dir string, n int64) (*chunkFetch, error) {
 		f.readers++
 		return f, nil
 	}
-	file, err := os.CreateTemp(filepath.Join(dir, "link"), ".tmp-"+l.VK8+"."+strconv.FormatInt(n, 10)+"-*")
+	file, err := os.CreateTemp(filepath.Join(dir, "link"), ".tmp-"+chunkName(l.VK8, n)+"-*")
 	if err != nil {
 		return nil, err
 	}
+	// Not r's context: the readers who join later read on when r leaves.
 	ctx, cancel := context.WithTimeout(context.Background(), chunkTimeout)
-	start := n * chunkSize
 	f := &chunkFetch{
-		s: s, key: key, n: n, size: min(start+chunkSize, l.Src.Size) - start,
+		s: s, key: key, n: n, size: chunkLen(l.Src.Size, n),
 		file: file, cancel: cancel, finished: make(chan struct{}), readers: 1,
 	}
 	f.cond = sync.NewCond(&f.mu)
+	// ponytail: keep reads <dir>/link under the pod's lock, once per new
+	// download (≤ 12800 names at 50 GiB); count outside the lock if joins
+	// queue behind it.
+	if s.keep(l, r, dir) {
+		f.keep = filepath.Join(dir, "link", chunkName(l.VK8, n))
+	}
 	s.fetches[key] = f
 	go f.download(ctx, l)
 	return f, nil
@@ -110,8 +119,10 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 	if err != nil && !errors.Is(err, context.Canceled) {
 		log.WithFields(log.Fields{"id": l.ID, "chunk": f.n}).WithError(cause(err)).Warn("link chunk cut")
 	}
-	// No cache yet: the file goes, its readers keep reading through the fd.
-	_ = os.Remove(f.file.Name())
+	// Its readers read on through the fd, renamed or removed.
+	if f.keep == "" || class != "" || err != nil || os.Rename(f.file.Name(), f.keep) != nil {
+		_ = os.Remove(f.file.Name())
+	}
 	f.mu.Lock()
 	f.class, f.err, f.done = class, err, true
 	f.cond.Broadcast()
@@ -142,11 +153,14 @@ func (f *chunkFetch) wait() string {
 	return f.class
 }
 
-// readAt reads the chunk at off once more than off is written or the
-// download is over; a download that stopped short is an error.
-func (f *chunkFetch) readAt(p []byte, off int64) (int, error) {
+// readAt reads the chunk at off once more than off is written, the
+// download is over or the reader's ctx is done; a download that stopped
+// short is an error.
+func (f *chunkFetch) readAt(ctx context.Context, p []byte, off int64) (int, error) {
+	stop := context.AfterFunc(ctx, f.wake)
+	defer stop()
 	f.mu.Lock()
-	for f.written <= off && !f.done {
+	for f.written <= off && !f.done && ctx.Err() == nil {
 		f.cond.Wait()
 	}
 	written, class, err := f.written, f.class, f.err
@@ -159,8 +173,28 @@ func (f *chunkFetch) readAt(p []byte, off int64) (int, error) {
 		return 0, errChunkRefused
 	case err != nil:
 		return 0, err
+	case ctx.Err() != nil: // the reader left; the others read on
+		return 0, ctx.Err()
 	}
 	return 0, io.EOF
+}
+
+// wake wakes f's waiting readers to look again.
+func (f *chunkFetch) wake() {
+	f.mu.Lock()
+	f.cond.Broadcast()
+	f.mu.Unlock()
+}
+
+// diskChunk is chunk n read from its file on disk: a download that is over,
+// in no map, with file its one reader's own.
+func diskChunk(s *LinkSeeder, file *os.File, n, size int64) *chunkFetch {
+	finished := make(chan struct{})
+	close(finished)
+	f := &chunkFetch{s: s, n: n, size: size, file: file, cancel: func() {}, finished: finished,
+		readers: 1, ready: true, written: size, done: true}
+	f.cond = sync.NewCond(&f.mu)
+	return f
 }
 
 // leave ends a reader. The last one cancels a download still running and

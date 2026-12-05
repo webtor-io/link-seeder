@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 
 	log "github.com/sirupsen/logrus"
@@ -15,11 +16,12 @@ const classLocal = "local"
 
 // linkReader is a link's bytes as http.ServeContent reads them: Seek moves
 // without I/O, Read takes the exact answer primed for the range, else the
-// chunk the position falls in. prime decides the status before ServeContent
-// writes it.
+// chunk the position falls in, from disk or from its download. prime decides
+// the status before ServeContent writes it.
 type linkReader struct {
 	s   *LinkSeeder
 	l   *link
+	r   *http.Request   // the read: its X-Role decides whether a download is kept
 	ctx context.Context // of the response
 	pos int64
 
@@ -31,15 +33,19 @@ type linkReader struct {
 	cur      *chunkFetch
 }
 
-func newLinkReader(ctx context.Context, s *LinkSeeder, l *link) *linkReader {
-	return &linkReader{s: s, l: l, ctx: ctx}
+func newLinkReader(ctx context.Context, s *LinkSeeder, l *link, r *http.Request) *linkReader {
+	return &linkReader{s: s, l: l, r: r, ctx: ctx}
 }
 
 // prime asks the source for what the response starts with, before the
 // response's status is written: "" or the class of the refusal. An exact
-// range is fetched as asked and read by Read; any other start joins its
-// chunk and waits until the source's answer passed its checks.
+// range inside a chunk on disk is read from it; any other exact range is
+// fetched as asked and read by Read; any other start joins its chunk and
+// waits until the source's answer passed its checks.
 func (lr *linkReader) prime(start, end int64, exact bool) string {
+	if k := start / chunkSize; exact && k == end/chunkSize && lr.fromDisk(k) {
+		return ""
+	}
 	if exact {
 		resp, class := lr.s.src.fetch(lr.ctx, lr.l.Src, start, end)
 		if class != "" {
@@ -82,7 +88,28 @@ func (lr *linkReader) prepare() error {
 	return nil
 }
 
-// joinChunk leaves the current chunk and joins chunk k.
+// fromDisk takes chunk k from disk if it is there. The dir is locked as it
+// is and never made: a miss leaves nothing behind.
+func (lr *linkReader) fromDisk(k int64) bool {
+	dir, err := GetDir(lr.s.tom.p, lr.l.ID)
+	if err != nil {
+		return false
+	}
+	lock, err := lockLinkDir(dir)
+	if err != nil {
+		return false
+	}
+	f := lr.s.hit(lr.l, dir, k)
+	if f == nil {
+		_ = lock.Close()
+		return false
+	}
+	lr.dir, lr.lock, lr.cur = dir, lock, diskChunk(lr.s, f, k, chunkLen(lr.l.Src.Size, k))
+	return true
+}
+
+// joinChunk leaves the current chunk and takes chunk k: from disk, else
+// from its download.
 func (lr *linkReader) joinChunk(k int64) error {
 	if lr.cur != nil {
 		lr.cur.leave()
@@ -91,7 +118,11 @@ func (lr *linkReader) joinChunk(k int64) error {
 	if err := lr.prepare(); err != nil {
 		return err
 	}
-	f, err := lr.s.join(lr.l, lr.dir, k)
+	if f := lr.s.hit(lr.l, lr.dir, k); f != nil {
+		lr.cur = diskChunk(lr.s, f, k, chunkLen(lr.l.Src.Size, k))
+		return nil
+	}
+	f, err := lr.s.join(lr.l, lr.r, lr.dir, k)
 	if err != nil {
 		return err
 	}
@@ -117,7 +148,7 @@ func (lr *linkReader) Read(p []byte) (int, error) {
 	}
 	// An error mid-body ends the response short: THP resumes with
 	// bytes=N- and requires 206.
-	n, err := lr.cur.readAt(p[:min(int64(len(p)), lr.cur.size-(lr.pos-k*chunkSize))], lr.pos-k*chunkSize)
+	n, err := lr.cur.readAt(lr.ctx, p[:min(int64(len(p)), lr.cur.size-(lr.pos-k*chunkSize))], lr.pos-k*chunkSize)
 	lr.pos += int64(n)
 	return n, err
 }
@@ -140,7 +171,7 @@ func (lr *linkReader) Seek(offset int64, whence int) (int64, error) {
 }
 
 // close ends the reads: the last reader of a chunk waits for its temp file
-// to go before .lock is let go.
+// to be renamed or removed before .lock is let go.
 func (lr *linkReader) close() {
 	if lr.exact != nil {
 		_ = lr.exact.Close()

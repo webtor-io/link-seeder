@@ -37,7 +37,13 @@ func run(c *cli.Context) error {
 	linkStoreMap := s.NewLinkStoreMap(torrentStore)
 
 	// Setting LinkSeeder
-	linkSeeder := s.NewLinkSeeder(c, touchMap, linkStoreMap, sourceClient, cacheSwitch)
+	linkSeeder, err := s.NewLinkSeeder(c, touchMap, linkStoreMap, sourceClient, cacheSwitch)
+	if err != nil {
+		return err
+	}
+	// It sweeps the temp files of chunk downloads a killed pod left behind.
+	services = append(services, linkSeeder)
+	defer linkSeeder.Close()
 
 	// Setting Web
 	web := s.NewWeb(c, linkSeeder)
@@ -69,7 +75,7 @@ func run(c *cli.Context) error {
 	serve := cs.NewServe(services...)
 
 	// And SERVE!
-	err := serve.Serve()
+	err = serve.Serve()
 	if err != nil {
 		log.WithError(err).Error("got server error")
 	}

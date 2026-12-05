@@ -16,7 +16,10 @@ import (
 	"github.com/webtor-io/torrent-store/links"
 )
 
-const StreamStallTimeoutFlag = "stream-stall-timeout"
+const (
+	StreamStallTimeoutFlag = "stream-stall-timeout"
+	CacheBudgetFlag        = "per-torrent-cache-budget"
+)
 
 func RegisterSeederFlags(f []cli.Flag) []cli.Flag {
 	return append(f,
@@ -32,6 +35,14 @@ func RegisterSeederFlags(f []cli.Flag) []cli.Flag {
 			Value:  10 * time.Minute,
 			EnvVar: "STREAM_STALL_TIMEOUT",
 		},
+		// The torrent's budget, by the same name and value as the seeder's
+		// (torrent-web-seeder 8715643 server/services/torrent_client.go:372-377).
+		cli.StringFlag{
+			Name:   CacheBudgetFlag,
+			Usage:  "most chunks of one link kept on disk (e.g. 50GB, 0 = unlimited); past it a miss is not kept",
+			Value:  "50GB",
+			EnvVar: "PER_TORRENT_CACHE_BUDGET",
+		},
 	)
 }
 
@@ -43,24 +54,32 @@ type LinkSeeder struct {
 	lsm          *LinkStoreMap // nil: every read is 424 off
 	src          *sourceClient
 	cache        *cacheSwitch
+	budget       int64 // bytes of chunks one ID keeps on disk; 0: no ceiling
 	busyPerID    int
+	stop         chan struct{} // closed by Close: Serve's sweeps end
 
 	mu       sync.Mutex
 	inflight map[string]int         // answers in progress by ID
 	fetches  map[string]*chunkFetch // chunk downloads by ID.number
 }
 
-func NewLinkSeeder(c *cli.Context, tom *TouchMap, lsm *LinkStoreMap, src *sourceClient, cache *cacheSwitch) *LinkSeeder {
+func NewLinkSeeder(c *cli.Context, tom *TouchMap, lsm *LinkStoreMap, src *sourceClient, cache *cacheSwitch) (*LinkSeeder, error) {
+	budget, err := cacheBudget(c.String(CacheBudgetFlag))
+	if err != nil {
+		return nil, err
+	}
 	return &LinkSeeder{
 		tom:          tom,
 		stallTimeout: c.Duration(StreamStallTimeoutFlag),
 		lsm:          lsm,
 		src:          src,
 		cache:        cache,
+		budget:       budget,
 		busyPerID:    busyPerID,
+		stop:         make(chan struct{}),
 		inflight:     map[string]int{},
 		fetches:      map[string]*chunkFetch{},
-	}
+	}, nil
 }
 
 func (s *LinkSeeder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -126,7 +145,7 @@ func (s *LinkSeeder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	lr := newLinkReader(ctx, s, l)
+	lr := newLinkReader(ctx, s, l, r)
 	defer lr.close()
 	// ServeContent writes the status before its first Read: a refusal of
 	// the source has to come now.

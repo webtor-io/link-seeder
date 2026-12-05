@@ -36,7 +36,10 @@ func TestQueries(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			data := t.TempDir()
-			s := NewLinkSeeder(testContext(t, data), testTouchMap(t, data), nil, nil, nil)
+			s, err := NewLinkSeeder(testContext(t, data), testTouchMap(t, data), nil, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
 			r := httptest.NewRequest(http.MethodGet, c.target, nil)
 			r.Header.Set("X-Info-Hash", lsID)
 			rec := serve(s, r)

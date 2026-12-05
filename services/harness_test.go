@@ -108,7 +108,11 @@ func newTestSeeder(t *testing.T, routes map[string]http.Handler, descs map[strin
 		return nil, status.Error(codes.NotFound, "no link")
 	}
 	c := testContext(t, filepath.Join(dataDir, testShards))
-	return NewLinkSeeder(c, NewTouchMap(c), lsm, src, nil), dataDir, pulls
+	s, err := NewLinkSeeder(c, NewTouchMap(c), lsm, src, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, dataDir, pulls
 }
 
 // seedOne is a seeder with one link of b.mp4 over content at

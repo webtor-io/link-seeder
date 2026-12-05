@@ -7,9 +7,7 @@ source. The process follows torrent-web-seeder's: urfave/cli, common-services,
 its web server, log redaction, shard dirs with `.touch` and `.lock`, and the
 stall guard are copies (each file names its source revision).
 
-Reads go through the source and temp files; the piece cache is not written
-yet, every chunk file is removed once its download ends. Without
-`TORRENT_STORE_SERVICE_HOST` every read of a link answers `424` with
+Without `TORRENT_STORE_SERVICE_HOST` every read of a link answers `424` with
 `X-Link-Error: off`.
 
 ## What it answers
@@ -42,6 +40,29 @@ download per chunk on the pod, its readers reading the temp file
 the `Range`. A cut mid-body drops the connection: THP resumes with
 `bytes=N-`.
 
+## Piece cache
+
+`<dir>` is the ID's dir on its shard, as the seeder's (`GetDir`), under the
+same cleaner: `.touch` before the dir, `.lock` held shared by every read of
+the dir.
+
+- A complete chunk download is renamed into `<dir>/link/<vk[:8]>.<n>` and
+  read from there by later viewers, each through its own descriptor (a dir
+  the cleaner removes under a reader is read on to the end). An exact range
+  inside a chunk on disk is read from it too.
+- A download runs on its own context: a viewer who leaves does not cut the
+  others; the last one to leave cancels it.
+- A chunk is written only after the source's `206` passed every check; a
+  chunk on disk of the wrong size (the last is shorter) is removed and
+  fetched again.
+- Not written: reads with `X-Role: vault`, descriptors with `no-store`,
+  the cache switched `off` (then not read either), and chunks past
+  `PER_TORRENT_CACHE_BUDGET` per ID; those misses go through a temp file
+  removed after the answer.
+- Every 10 minutes `.tmp-*` files older than 10 minutes under
+  `<shard>/a71016d62482*/link/` (left by a pod killed mid-download) are
+  removed.
+
 ## Response codes (the full set, as the later tasks fill it in)
 
 | State | Answer |
@@ -67,6 +88,7 @@ All but `building` (Э5) are answered now.
 | `--port` | `WEB_PORT` | `8080` | HTTP port |
 | `--data-dir` | `DATA_DIR` | `os.TempDir()` | root of the shards (`<dir>*` as in the seeder) |
 | `--stream-stall-timeout` | `STREAM_STALL_TIMEOUT` | `10m` | cancel a response with no progress for this long; `0` disables |
+| `--per-torrent-cache-budget` | `PER_TORRENT_CACHE_BUDGET` | `50GB` (2³⁰ per GB) | most chunks of one link kept on disk, the seeder's torrent budget; `0` is no ceiling |
 | `--link-deny-hosts-file` | `LINK_DENY_HOSTS_FILE` | none: no host denied | file of hosts whose links are refused (key `LINK_DENY_HOSTS` of ConfigMap `links`), re-read every 30s; `*` refuses every link; checked on every hop |
 | `--link-cache-file` | `LINK_CACHE_FILE` | none: the cache is on | file of the cache switch (key `cache` of ConfigMap `links`), re-read every 30s; `off` turns the piece cache off |
 | `--link-own-hosts` | `LINK_OWN_HOSTS` | none | our own hosts, comma-separated; a source or a redirect onto their sites (eTLD+1) is refused |
