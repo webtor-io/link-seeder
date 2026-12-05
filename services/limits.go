@@ -66,8 +66,8 @@ func (s *slots) try(site string) (release func(), ok bool) {
 type budget struct {
 	rx, tx  int64
 	decayed int64
-	at     time.Time // the last move: a take that passed, a refund, a send
-	closed time.Time // when the gap last closed by sessionDecay
+	at      time.Time // the last move: a take that passed, a refund, a send
+	closed  time.Time // when the gap last closed by sessionDecay
 }
 
 // budgets are the sessions' budgets by sha1 of the session key, so a key's
