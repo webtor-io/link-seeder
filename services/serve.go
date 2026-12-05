@@ -1,9 +1,11 @@
-// Copied from torrent-web-seeder 8715643 server/services/web_seeder.go.
+// Copied from torrent-web-seeder 8715643 server/services/web_seeder.go;
+// Content-Disposition by mime.FormatMediaType, not the seeder's concatenation.
 
 package services
 
 import (
 	"io"
+	"mime"
 	"net/http"
 	"path/filepath"
 	"time"
@@ -16,7 +18,13 @@ func serveHeaders(w http.ResponseWriter, r *http.Request, p string) (download bo
 	_, download = r.URL.Query()["download"]
 	if download {
 		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Disposition", "attachment; filename=\""+filepath.Base(p)+"\"")
+		// The name is the source's: a quote in it must not close the
+		// parameter (W2-23). "" when it cannot be said.
+		cd := mime.FormatMediaType("attachment", map[string]string{"filename": filepath.Base(p)})
+		if cd == "" {
+			cd = "attachment"
+		}
+		w.Header().Set("Content-Disposition", cd)
 	}
 	if r.Header.Get("Origin") != "" {
 		w.Header().Set("Access-Control-Allow-Credentials", "true")
