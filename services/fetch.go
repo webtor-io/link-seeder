@@ -154,11 +154,6 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 			}
 		}
 	}
-	if class != "" {
-		// Refused before ready, by the source or by chunk 0's fp: got bytes
-		// came, the rest of the chunk goes back to the session.
-		f.s.budgets.refund(f.session, f.size-got)
-	}
 	f.s.answered(l.ID, f.dir, class)
 	if class == "" {
 		f.mu.Lock()
@@ -168,6 +163,12 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 		if _, err = io.CopyN(f, resp.Body, f.size-got); errors.Is(err, io.EOF) {
 			err = io.ErrUnexpectedEOF
 		}
+	}
+	if class != "" || err != nil {
+		// Refused before ready (by the source, by chunk 0's fp), cut, or
+		// cancelled: the bytes that came count, the rest of the chunk goes
+		// back to the session.
+		f.s.budgets.refund(f.session, f.size-f.written)
 	}
 	if err != nil {
 		// A download cut partway takes no new readers, though a slow earlier

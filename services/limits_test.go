@@ -106,6 +106,51 @@ func waitStalled(t *testing.T, w *stallWriter, d time.Duration) {
 	}
 }
 
+// leavingWriter is a client that takes left bytes and leaves: every write
+// past them fails.
+type leavingWriter struct {
+	h         http.Header
+	code      int
+	got, left int
+	first     func() // unless nil, run before the first write of a 206
+}
+
+func (w *leavingWriter) Header() http.Header  { return w.h }
+func (w *leavingWriter) WriteHeader(code int) { w.code = code }
+func (w *leavingWriter) Write(p []byte) (int, error) {
+	if w.first != nil && w.code == http.StatusPartialContent {
+		w.first()
+		w.first = nil
+	}
+	n := min(len(p), w.left-w.got)
+	w.got += n
+	if n < len(p) {
+		return n, errors.New("client gone")
+	}
+	return n, nil
+}
+
+// waitChunk waits until the download of key (ID.number) has all its bytes.
+func waitChunk(t *testing.T, s *LinkSeeder, key string) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		s.mu.Lock()
+		f := s.fetches[key]
+		s.mu.Unlock()
+		if f != nil {
+			f.mu.Lock()
+			in := f.written == f.size
+			f.mu.Unlock()
+			if in {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: the download is not in", key)
+		}
+	}
+}
+
 // isBusy fails t unless rec is 424 busy with Retry-After 30.
 func isBusy(t *testing.T, what string, rec *httptest.ResponseRecorder) {
 	t.Helper()
@@ -276,6 +321,8 @@ func TestSessionBudget(t *testing.T) {
 	quietLog(t)
 	t.Run("unit", func(t *testing.T) {
 		var b budgets
+		now := time.Now()
+		b.now = func() time.Time { return now }
 		if !b.take("s", 16<<20) {
 			t.Fatal("take 16 MiB: false")
 		}
@@ -286,6 +333,22 @@ func TestSessionBudget(t *testing.T) {
 		if b.take("s", 1) { // the control of 2.23: 1 MiB sent, 17 MiB from the source
 			t.Fatal("take 1 byte over the slack: true")
 		}
+		// The gap closes by 1 MiB a second, and never below zero.
+		now = now.Add(time.Second)
+		if !b.take("s", 1<<20) {
+			t.Fatal("take 1 MiB a second on: false")
+		}
+		if b.take("s", 1) {
+			t.Fatal("take 1 byte over the slack a second on: true")
+		}
+		now = now.Add(time.Minute)
+		if !b.take("s", 16<<20) {
+			t.Fatal("take 16 MiB a minute on: false")
+		}
+		if b.take("s", 1) {
+			t.Fatal("take 1 byte over 16 MiB a minute on: true, the gap went below zero")
+		}
+		now = time.Now()
 		if !b.take("t", sessionSlack) {
 			t.Fatal("another session: false")
 		}
@@ -313,6 +376,24 @@ func TestSessionBudget(t *testing.T) {
 		b.take(long, 1)
 		if e := b.m[sha1.Sum([]byte(long))]; e == nil || e.rx != 1 {
 			t.Fatalf("budget of a 1 MiB key: %+v", e)
+		}
+	})
+	// A refused take is no move: a session refused for an hour goes.
+	t.Run("refused swept", func(t *testing.T) {
+		var b budgets
+		at := time.Now()
+		now := at
+		b.now = func() time.Time { return now }
+		b.take("r", 1<<20)
+		for range 5 {
+			now = now.Add(10 * time.Minute)
+			if b.take("r", 2*sessionSlack) {
+				t.Fatal("take twice the slack: true")
+			}
+		}
+		b.sweep(at.Add(61 * time.Minute))
+		if len(b.m) != 0 {
+			t.Fatalf("%d budgets 61 min after the last take that passed, want 0", len(b.m))
 		}
 	})
 	// At most budgetsMax budgets: a new session drops the one that moved
@@ -357,7 +438,10 @@ func TestSessionBudget(t *testing.T) {
 		id, desc := mkGen(t, srcURL, size)
 		s, _, _ := newTestSeeder(t, map[string]http.Handler{"files.example.org:80": &genSource{size: size}}, map[string][]byte{id: desc})
 		s.cache = cacheOff(t)
-		// 300 KiB and a byte: over exactMax, so a chunk each.
+		now := time.Now()
+		s.budgets.now = func() time.Time { return now }
+		// 300 KiB and a byte: over exactMax, so a chunk each. Its range read,
+		// the chunk's download finishes: the source sent all of it.
 		rng := func(k int) string { return fmt.Sprintf("bytes=%d-%d", k*chunkSize, k*chunkSize+300<<10) }
 		for k := range 4 {
 			if rec := read(s, id, "S", rng(k)); rec.Code != 206 || rec.Body.Len() != 300<<10+1 {
@@ -365,6 +449,11 @@ func TestSessionBudget(t *testing.T) {
 			}
 		}
 		isBusy(t, "chunk 4 of session S", read(s, id, "S", rng(4)))
+		// The gap closes by 1 MiB a second: S reads on 4 s later.
+		now = now.Add(4 * time.Second)
+		if rec := read(s, id, "S", rng(4)); rec.Code != 206 || rec.Body.Len() != 300<<10+1 {
+			t.Fatalf("chunk 4 of session S 4 s on: %d %q, %d bytes", rec.Code, rec.Header().Get("X-Link-Error"), rec.Body.Len())
+		}
 		if rec := read(s, id, "T", rng(4)); rec.Code != 206 || rec.Body.Len() != 300<<10+1 {
 			t.Fatalf("session T: %d %q, %d bytes", rec.Code, rec.Header().Get("X-Link-Error"), rec.Body.Len())
 		}
@@ -375,6 +464,73 @@ func TestSessionBudget(t *testing.T) {
 		s.sweep(time.Now().Add(2 * time.Hour))
 		if len(s.budgets.m) != 0 {
 			t.Fatalf("%d budgets left by a sweep 2 h on", len(s.budgets.m))
+		}
+	})
+	// A player that seeks: 12 open ranges in 12 chunks, 512 KiB read of each
+	// before the client leaves. A slow source has sent part of each chunk:
+	// only that part counts. A fast one sent all of it: the gap closes while
+	// the viewer watches, 3 s a seek.
+	t.Run("seeks", func(t *testing.T) {
+		const size = 64 << 20
+		for _, fast := range []bool{false, true} {
+			t.Run(fmt.Sprintf("fast=%v", fast), func(t *testing.T) {
+				id, desc := mkGen(t, srcURL, size)
+				gen := &genSource{size: size}
+				src := http.Handler(gen)
+				if !fast {
+					src = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						var start, end int64
+						if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err != nil || end-start+1 != chunkSize {
+							gen.ServeHTTP(w, r)
+							return
+						}
+						w.Header().Set("ETag", srcETag)
+						w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
+						w.Header().Set("Content-Length", strconv.Itoa(chunkSize))
+						w.WriteHeader(http.StatusPartialContent)
+						_, _ = io.Copy(w, io.NewSectionReader(genFile(size), start, 1<<20))
+						w.(http.Flusher).Flush()
+						<-r.Context().Done()
+					})
+				}
+				s, _, _ := newTestSeeder(t, map[string]http.Handler{"files.example.org:80": src}, map[string][]byte{id: desc})
+				now := time.Now()
+				s.budgets.now = func() time.Time { return now }
+				for k := range 12 {
+					w := &leavingWriter{h: http.Header{}, left: 512 << 10}
+					if fast { // the whole chunk is in before the client leaves
+						w.first = func() { waitChunk(t, s, id+"."+strconv.Itoa(k)) }
+					}
+					r := linkReq(http.MethodGet, id, "b.mp4", fmt.Sprintf("bytes=%d-", int64(k)*chunkSize+1000))
+					r.Header.Set("X-Session-ID", "V")
+					s.ServeHTTP(w, r)
+					if w.code != 206 || w.got != 512<<10 {
+						t.Fatalf("seek %d: %d %q, %d bytes", k+1, w.code, w.h.Get("X-Link-Error"), w.got)
+					}
+					if fast {
+						now = now.Add(3 * time.Second)
+					}
+				}
+			})
+		}
+	})
+	// nginx-vod's reads: closed 4 MiB ranges, one after the other, not
+	// aligned to chunks: each needs the rest of a chunk and the head of the
+	// next, read whole by the next range.
+	t.Run("nginx-vod", func(t *testing.T) {
+		const size = 64 << 20
+		id, desc := mkGen(t, srcURL, size)
+		s, _, _ := newTestSeeder(t, map[string]http.Handler{"files.example.org:80": &genSource{size: size}}, map[string][]byte{id: desc})
+		now := time.Now()
+		s.budgets.now = func() time.Time { return now }
+		buf := make([]byte, chunkSize)
+		for k := int64(0); 1000+(k+1)*chunkSize <= size; k++ {
+			from := 1000 + k*chunkSize
+			rec := read(s, id, "N", fmt.Sprintf("bytes=%d-%d", from, from+chunkSize-1))
+			_, _ = genFile(size).ReadAt(buf, from)
+			if rec.Code != 206 || !bytes.Equal(rec.Body.Bytes(), buf) {
+				t.Fatalf("read %d: %d %q, %d bytes", k+1, rec.Code, rec.Header().Get("X-Link-Error"), rec.Body.Len())
+			}
 		}
 	})
 	// Exact reads count too: a client gone before the first byte is sent

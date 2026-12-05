@@ -17,8 +17,10 @@ const (
 	sourceSlots = 64
 	hostSlots   = 16
 	// sessionSlack is how many bytes more than it was sent a session may
-	// have asked of sources.
+	// have asked of sources; the gap closes by sessionDecay bytes a second,
+	// never below zero.
 	sessionSlack = 16 << 20
+	sessionDecay = 1 << 20
 	// budgetIdle is how long a session's budget is kept without a move.
 	budgetIdle = time.Hour
 	// budgetsMax is how many sessions' budgets a pod keeps; a new one past it
@@ -62,22 +64,37 @@ func (s *slots) try(site string) (release func(), ok bool) {
 // budget is a session's bytes asked of sources (rx) and sent to it (tx).
 type budget struct {
 	rx, tx int64
-	at     time.Time // the last move
+	at     time.Time // the last move: a take that passed, a refund, a send
+	closed time.Time // when the gap last closed by sessionDecay
 }
 
 // budgets are the sessions' budgets by sha1 of the session key, so a key's
 // length costs nothing; the zero value is ready.
 type budgets struct {
+	now func() time.Time // nil: time.Now
+
 	mu sync.Mutex
 	m  map[[sha1.Size]byte]*budget
 }
 
-// get is key's budget marked as moved, or nil; under b.mu.
-func (b *budgets) get(key string) *budget {
-	e := b.m[sha1.Sum([]byte(key))]
-	if e != nil {
-		e.at = time.Now()
+func (b *budgets) clock() time.Time {
+	if b.now != nil {
+		return b.now()
 	}
+	return time.Now()
+}
+
+// get is key's budget, its gap rx − tx closed by sessionDecay a second
+// since it last was, never below zero, or nil; under b.mu.
+func (b *budgets) get(key string, now time.Time) *budget {
+	e := b.m[sha1.Sum([]byte(key))]
+	if e == nil {
+		return nil
+	}
+	if gap, d := e.rx-e.tx, now.Sub(e.closed); gap > 0 && d > 0 {
+		e.tx += min(gap, int64(d.Seconds()*sessionDecay))
+	}
+	e.closed = now
 	return e
 }
 
@@ -87,7 +104,8 @@ func (b *budgets) get(key string) *budget {
 func (b *budgets) take(key string, n int64) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	e := b.get(key)
+	now := b.clock()
+	e := b.get(key, now)
 	if e == nil {
 		if b.m == nil {
 			b.m = map[[sha1.Size]byte]*budget{}
@@ -95,13 +113,14 @@ func (b *budgets) take(key string, n int64) bool {
 		if len(b.m) >= budgetsMax {
 			b.dropOldest()
 		}
-		e = &budget{at: time.Now()}
+		e = &budget{at: now, closed: now}
 		b.m[sha1.Sum([]byte(key))] = e
 	}
 	if e.rx+n > e.tx+sessionSlack {
-		return false
+		return false // no move: a session refused for budgetIdle goes with the sweep
 	}
 	e.rx += n
+	e.at = now
 	return true
 }
 
@@ -119,13 +138,15 @@ func (b *budgets) dropOldest() {
 	delete(b.m, old)
 }
 
-// refund gives back n bytes taken for a request that was refused before
-// they came; a session without a budget has nothing to give back.
+// refund gives back n bytes taken for a read the source did not send; a
+// session without a budget has nothing to give back.
 func (b *budgets) refund(key string, n int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if e := b.get(key); e != nil {
+	now := b.clock()
+	if e := b.get(key, now); e != nil {
 		e.rx -= n
+		e.at = now
 	}
 }
 
@@ -134,8 +155,10 @@ func (b *budgets) refund(key string, n int64) {
 func (b *budgets) sent(key string, n int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if e := b.get(key); e != nil {
+	now := b.clock()
+	if e := b.get(key, now); e != nil {
 		e.tx += n
+		e.at = now
 	}
 }
 

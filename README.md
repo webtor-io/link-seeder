@@ -96,15 +96,19 @@ the dir and every chunk download.
   after it a cut, and the temp file is removed.
 - A session (`X-Session-ID`, else `X-Uid`, else one budget per link ID
   shared by every request of it without either) may have asked sources for
-  at most 16 MiB more than it was sent. A budget is made by the first
-  request that asks a source, kept by the sha1 of its key, at most 100 000
-  on a pod (a new one past it drops the one that moved longest ago). A new chunk download or exact read counts its length
-  when it starts; joining a running download, a read from disk, fp's tail
-  and the check count nothing. A download refused before its answer passed
-  its checks (by the source, or by chunk 0's fp: its tail refused or cut,
-  another fp) counts only the bytes that came.
-  Over the budget: `424 busy`, or a cut mid-stream. A budget that has not
-  moved for an hour goes with the 10-minute sweep.
+  at most 16 MiB more than it was sent; the gap closes by 1 MiB a second,
+  never below zero, so a viewer who seeks or reads unaligned ranges is not
+  held, and one walking chunks gets at most 1 MiB/s past what it is sent. A
+  budget is made by the first request that asks a source, kept by the sha1
+  of its key, at most 100 000 on a pod (a new one past it drops the one
+  that moved longest ago). A new chunk download or exact read counts its
+  length when it starts; joining a running download, a read from disk,
+  fp's tail and the check count nothing. A download that does not complete
+  (refused before its answer passed its checks, by the source or by chunk
+  0's fp; cut; cancelled because its client left) counts only the bytes
+  that came. Over the budget: `424 busy`, or a cut mid-stream. A budget
+  whose last take that passed, refund or send is an hour old goes with the
+  10-minute sweep: a refused take is no move.
 - No readahead: a chunk is asked for only when a reader reaches it. Chunks
   are never held in memory.
 
