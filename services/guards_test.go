@@ -47,15 +47,15 @@ func TestWeakETag(t *testing.T) {
 }
 
 // A ban reaches the bytes on disk with the verdict: the map forgets a
-// descriptor after its TTL, the store says PermissionDenied, and the chunk
-// is neither read nor confirmed with the source.
+// descriptor after its TTL (dropped here), the store says PermissionDenied,
+// and the chunk is neither read nor confirmed with the source.
 func TestBanClosesCache(t *testing.T) {
 	quietLog(t)
 	data := fill(1 << 20)
 	s, _, id, src := seedOne(t, data)
 	_, desc := mkMP4(t, data)
 	var banned atomic.Bool
-	s.lsm = newLinkStoreMap(50 * time.Millisecond)
+	s.lsm = newLinkStoreMap(linkStoreTTL)
 	s.lsm.pull = func(context.Context, string) ([]byte, error) {
 		if banned.Load() {
 			return nil, status.Error(codes.PermissionDenied, "banned")
@@ -72,7 +72,7 @@ func TestBanClosesCache(t *testing.T) {
 	}
 	n, tx := len(src.seen()), cacheTx()
 	banned.Store(true)
-	time.Sleep(80 * time.Millisecond)
+	s.lsm.Drop(id) // the descriptor's TTL in lsm runs out
 	rec := serve(s, linkReq(http.MethodGet, id, "b.mp4", ""))
 	if rec.Code != 404 || rec.Header().Get("X-Link-Error") != "blocked" || rec.Body.Len() > 20 {
 		t.Fatalf("%d %q, %d bytes, want 404 blocked", rec.Code, rec.Header().Get("X-Link-Error"), rec.Body.Len())
@@ -86,19 +86,20 @@ func TestBanClosesCache(t *testing.T) {
 }
 
 // banAfter is a client that, once it has n bytes, has the link banned and
-// waits out the map's TTL before it takes more.
+// has its descriptor dropped from the map (its TTL run out) before it takes
+// more.
 type banAfter struct {
 	*httptest.ResponseRecorder
 	n      int
 	banned *atomic.Bool
-	ttl    time.Duration
+	drop   func()
 }
 
 func (w *banAfter) Write(p []byte) (int, error) {
 	n, err := w.ResponseRecorder.Write(p)
 	if w.Body.Len() >= w.n && !w.banned.Load() {
 		w.banned.Store(true)
-		time.Sleep(w.ttl)
+		w.drop()
 	}
 	return n, err
 }
@@ -125,7 +126,7 @@ func TestBanCutsOpenRead(t *testing.T) {
 			s, _, id, _ := seedOne(t, data)
 			_, desc := mkMP4(t, data)
 			var banned atomic.Bool
-			s.lsm = newLinkStoreMap(50 * time.Millisecond)
+			s.lsm = newLinkStoreMap(linkStoreTTL)
 			s.lsm.pull = func(context.Context, string) ([]byte, error) {
 				if banned.Load() {
 					return nil, c.err
@@ -139,7 +140,7 @@ func TestBanCutsOpenRead(t *testing.T) {
 			hook := logtest.NewGlobal()
 			defer hook.Reset()
 			before := series(t, prometheus.DefaultGatherer)
-			w := &banAfter{ResponseRecorder: httptest.NewRecorder(), n: chunkSize, banned: &banned, ttl: 80 * time.Millisecond}
+			w := &banAfter{ResponseRecorder: httptest.NewRecorder(), n: chunkSize, banned: &banned, drop: func() { s.lsm.Drop(id) }}
 			r := linkReq(http.MethodGet, id, "b.mp4", "bytes=0-")
 			r.Header.Set("X-Session-ID", session)
 			ctx, cancel := context.WithCancel(r.Context())

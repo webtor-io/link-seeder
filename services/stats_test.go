@@ -239,7 +239,7 @@ func TestStatsBanWhileOpen(t *testing.T) {
 	s, _, id, src := seedOne(t, data)
 	_, desc := mkMP4(t, data)
 	var banned atomic.Bool
-	s.lsm = newLinkStoreMap(50 * time.Millisecond)
+	s.lsm = newLinkStoreMap(linkStoreTTL)
 	s.lsm.pull = func(context.Context, string) ([]byte, error) {
 		if banned.Load() {
 			return nil, status.Error(codes.PermissionDenied, "banned")
@@ -255,7 +255,7 @@ func TestStatsBanWhileOpen(t *testing.T) {
 		t.Fatalf("before the ban %+v", f)
 	}
 	banned.Store(true)
-	time.Sleep(80 * time.Millisecond) // the descriptor's TTL in lsm
+	s.lsm.Drop(id) // the descriptor's TTL in lsm runs out
 	clk.Add(int64(time.Second))
 	f := s.frameOf(e)
 	if f.Source.State != classBlocked || f.Source.Host != "files.example.org" || f.Total != 6<<20 || f.Completed != 0 {
@@ -474,7 +474,7 @@ func TestStatsNoCheckForStoreRefusal(t *testing.T) {
 		s, _, id, src := seedOne(t, fill(1000))
 		_, desc := mkMP4(t, fill(1000))
 		var refused atomic.Bool
-		s.lsm = newLinkStoreMap(50 * time.Millisecond)
+		s.lsm = newLinkStoreMap(linkStoreTTL)
 		s.lsm.pull = func(context.Context, string) ([]byte, error) {
 			if refused.Load() {
 				return nil, err
@@ -485,7 +485,7 @@ func TestStatsNoCheckForStoreRefusal(t *testing.T) {
 		e := s.openStat(id)
 		tick(s, clk, e, 0) // the descriptor, and a check: nothing was known
 		refused.Store(true)
-		time.Sleep(80 * time.Millisecond) // the descriptor's TTL in lsm
+		s.lsm.Drop(id) // the descriptor's TTL in lsm runs out
 		n := len(src.seen())
 		tick(s, clk, e, confirmEvery+time.Second)
 		s.closeStat(id)
