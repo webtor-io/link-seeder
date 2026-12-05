@@ -82,46 +82,64 @@ type chunkFetch struct {
 func (s *LinkSeeder) join(l *link, r *http.Request, dir string, lock *os.File, n int64) (*chunkFetch, error) {
 	key := l.ID + "." + strconv.FormatInt(n, 10)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if f := s.fetches[key]; f != nil {
 		f.readers++
+		s.mu.Unlock()
 		return f, nil
 	}
+	s.mu.Unlock()
 	size, session := chunkLen(l.Src.Size, n), sessionKey(r, l.ID)
 	if !s.budgets.take(session, size) {
 		return nil, errBudget
 	}
+	// The disk is touched outside s.mu: every enter, exit and join of the
+	// pod waits on it. A download of key started meanwhile is joined below.
 	fd, err := syscall.Dup(int(lock.Fd()))
 	if err != nil {
 		s.budgets.refund(session, size)
 		return nil, err
 	}
 	own := os.NewFile(uintptr(fd), lock.Name()) // the same open file: shared for as long as either is open
-	file, err := os.CreateTemp(filepath.Join(dir, "link"), ".tmp-"+chunkName(l.VK8, n)+"-*")
+	file, err := createTemp(filepath.Join(dir, "link"), ".tmp-"+chunkName(l.VK8, n)+"-*")
 	if err != nil {
 		_ = own.Close()
 		s.budgets.refund(session, size)
 		return nil, err
 	}
+	// ponytail: the ceiling counts chunks on disk, not downloads in flight:
+	// an ID overshoots PER_TORRENT_CACHE_BUDGET by at most those (4 MiB
+	// each); count the temp files too if 2.19 shows it matters.
+	keep := ""
+	if s.keep(l, r, dir) {
+		keep = filepath.Join(dir, "link", chunkName(l.VK8, n))
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if f := s.fetches[key]; f != nil {
+		f.readers++
+		_ = file.Close()
+		_ = os.Remove(file.Name())
+		_ = own.Close()
+		s.budgets.refund(session, size)
+		return f, nil
+	}
+	if keep == "" {
+		mt.chunks.WithLabelValues("skip").Inc()
+	}
 	// Not r's context: the readers who join later read on when r leaves.
 	ctx, cancel := context.WithTimeout(context.Background(), s.chunkTimeout)
 	f := &chunkFetch{
-		s: s, key: key, n: n, size: size, session: session,
+		s: s, key: key, n: n, size: size, session: session, keep: keep,
 		file: file, lock: own, dir: dir, cancel: cancel, finished: make(chan struct{}), readers: 1,
 	}
 	f.cond = sync.NewCond(&f.mu)
-	// ponytail: keep reads <dir>/link under the pod's lock, once per new
-	// download (≤ 12800 names at 50 GiB); count outside the lock if joins
-	// queue behind it.
-	if s.keep(l, r, dir) {
-		f.keep = filepath.Join(dir, "link", chunkName(l.VK8, n))
-	} else {
-		mt.chunks.WithLabelValues("skip").Inc()
-	}
 	s.fetches[key] = f
 	go f.download(ctx, l)
 	return f, nil
 }
+
+// createTemp is os.CreateTemp; a test holds it to see s.mu free meanwhile.
+var createTemp = os.CreateTemp
 
 func (f *chunkFetch) download(ctx context.Context, l *link) {
 	defer close(f.finished)

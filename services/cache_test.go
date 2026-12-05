@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -602,5 +603,90 @@ func TestFinishedRangeDownloadHoldsDir(t *testing.T) {
 	}
 	if !cleanerDrop(t, dir) {
 		t.Fatal("the cleaner could not drop the dir after the download")
+	}
+}
+
+// holdCreateTemp makes createTemp wait for release once n calls are in it,
+// or for 2 s; entered gets one value per call.
+func holdCreateTemp(t *testing.T, n int) (entered chan struct{}, release func()) {
+	t.Helper()
+	entered, gate := make(chan struct{}, 16), make(chan struct{})
+	var mu sync.Mutex
+	in := 0
+	release = sync.OnceFunc(func() { close(gate) })
+	createTemp = func(dir, pattern string) (*os.File, error) {
+		entered <- struct{}{}
+		mu.Lock()
+		if in++; in == n {
+			release()
+		}
+		mu.Unlock()
+		select {
+		case <-gate:
+		case <-time.After(2 * time.Second):
+		}
+		return os.CreateTemp(dir, pattern)
+	}
+	t.Cleanup(func() { release(); createTemp = os.CreateTemp })
+	return entered, release
+}
+
+// A new download makes its temp file without the pod's lock: the answers of
+// other IDs enter and leave meanwhile.
+func TestJoinDiskOutsideLock(t *testing.T) {
+	quietLog(t)
+	data := fill(1 << 20)
+	s, _, id, _ := seedOne(t, data)
+	entered, release := holdCreateTemp(t, 2) // one call: held for 2 s or release
+	done := make(chan *httptest.ResponseRecorder)
+	go func() { done <- serve(s, linkReq(http.MethodGet, id, "b.mp4", "bytes=0-")) }()
+	<-entered
+	locked := make(chan struct{})
+	go func() { s.enter("other"); s.exit("other"); close(locked) }()
+	select {
+	case <-locked:
+	case <-time.After(time.Second):
+		t.Error("the pod's lock is held while a temp file is made")
+	}
+	release()
+	if rec := <-done; rec.Code != 206 || !bytes.Equal(rec.Body.Bytes(), data) {
+		t.Fatalf("%d, %d bytes", rec.Code, rec.Body.Len())
+	}
+}
+
+// Two readers of a chunk nobody downloads, both past the first look at the
+// running downloads: the second to register joins the first's download and
+// removes its own temp file.
+func TestJoinRaceOneDownload(t *testing.T) {
+	quietLog(t)
+	data := fill(1 << 20)
+	s, dataDir, id, src := seedOne(t, data)
+	entered, _ := holdCreateTemp(t, 2)
+	var wg sync.WaitGroup
+	recs := make([]*httptest.ResponseRecorder, 2)
+	for i := range recs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			recs[i] = serve(s, linkReq(http.MethodGet, id, "b.mp4", "bytes=0-"))
+		}()
+	}
+	wg.Wait()
+	if len(entered) != 2 {
+		t.Fatalf("%d temp files made, want 2: both readers past the first look", len(entered))
+	}
+	for i, rec := range recs {
+		if rec.Code != 206 || !bytes.Equal(rec.Body.Bytes(), data) {
+			t.Fatalf("reader %d: %d, %d bytes", i, rec.Code, rec.Body.Len())
+		}
+	}
+	if seen := src.seen(); !slices.Equal(seen, []string{"bytes=0-1048575"}) {
+		t.Fatalf("source saw %q, want one download", seen)
+	}
+	waitFetches(t, s)
+	for _, p := range linkFiles(t, dataDir) {
+		if strings.HasPrefix(filepath.Base(p), ".tmp-") {
+			t.Fatalf("%s left", p)
+		}
 	}
 }
