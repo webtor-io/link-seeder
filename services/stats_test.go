@@ -1,10 +1,16 @@
 package services
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
+	"maps"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -216,11 +222,7 @@ func TestStatsStoreVerdict(t *testing.T) {
 
 // Without a store every link is off, and the disk is not looked at.
 func TestStatsNoStore(t *testing.T) {
-	data := t.TempDir()
-	s, err := NewLinkSeeder(testContext(t, data), testTouchMap(t, data), nil, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s, data := noStoreSeeder(t)
 	e := s.openStat(lsID)
 	if f := s.frameOf(e); f != (statFrame{Status: 1, Source: sourceStat{State: classOff}}) {
 		t.Fatalf("%+v", f)
@@ -489,6 +491,215 @@ func TestStatsNoCheckForStoreRefusal(t *testing.T) {
 		s.closeStat(id)
 		if got := len(src.seen()) - n; got != 0 {
 			t.Errorf("%v: %d source requests for an ID the store refuses", err, got)
+		}
+	}
+}
+
+type event struct{ name, data string }
+
+// openStats opens a ?stats stream of id on s through the server's own stack
+// (access log, recover: the writer a pod's handler gets); its events come on
+// the channel, closed when the stream ends.
+func openStats(t *testing.T, s *LinkSeeder, id string) (*http.Response, <-chan event) {
+	t.Helper()
+	srv := httptest.NewServer(newServer(s).Handler)
+	t.Cleanup(srv.Close)
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/?stats=true", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Info-Hash", id)
+	c := &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 2 * time.Second}} // unflushed: a failure, not a hang
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() }) // runs before srv.Close
+	ch := make(chan event, 100)
+	go func() {
+		defer close(ch)
+		sc, name := bufio.NewScanner(resp.Body), ""
+		for sc.Scan() {
+			if v, ok := strings.CutPrefix(sc.Text(), "event: "); ok {
+				name = v
+			} else if v, ok := strings.CutPrefix(sc.Text(), "data: "); ok {
+				ch <- event{name, v}
+			}
+		}
+	}()
+	return resp, ch
+}
+
+// nextEvent is the next event within d; false: none came, or the stream ended.
+func nextEvent(ch <-chan event, d time.Duration) (event, bool) {
+	select {
+	case ev, ok := <-ch:
+		return ev, ok
+	case <-time.After(d):
+		return event{}, false
+	}
+}
+
+// nextNamed is the next event called name, each event within 2 s, the
+// others skipped.
+func nextNamed(t *testing.T, ch <-chan event, name string) event {
+	t.Helper()
+	for {
+		ev, ok := nextEvent(ch, 2*time.Second)
+		if !ok {
+			t.Fatalf("no %s within 2 s", name)
+		}
+		if ev.name == name {
+			return ev
+		}
+	}
+}
+
+// nextFrame is the next statupdate's frame.
+func nextFrame(t *testing.T, ch <-chan event) statFrame {
+	t.Helper()
+	var f statFrame
+	if err := json.Unmarshal([]byte(nextNamed(t, ch, "statupdate").data), &f); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func TestStatsStream(t *testing.T) {
+	quietLog(t)
+	if statsPing != 10*time.Second || statsMax != 30*time.Minute || rateWindow != 5 {
+		t.Fatal("a cadence of the spec moved")
+	}
+	s, _, id, _ := seedOne(t, fill(1000))
+	s.statsTick = time.Hour // the first frame does not wait for a tick
+	resp, ch := openStats(t, s, id)
+	h := resp.Header
+	if resp.StatusCode != 200 || h.Get("Content-Type") != "text/event-stream" ||
+		h.Get("Cache-Control") != "no-cache, no-store, no-transform" || h.Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("%d %v", resp.StatusCode, h)
+	}
+	ev, ok := nextEvent(ch, 2*time.Second)
+	if !ok || ev.name != "statupdate" {
+		t.Fatalf("first event %+v %v", ev, ok)
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(ev.data), &m); err != nil {
+		t.Fatal(err)
+	}
+	src, _ := m["source"].(map[string]any)
+	if k := slices.Sorted(maps.Keys(m)); !slices.Equal(k, []string{"completed", "leechers", "live", "peers", "seeders", "source", "status", "total"}) {
+		t.Errorf("keys %v", k)
+	}
+	if k := slices.Sorted(maps.Keys(src)); !slices.Equal(k, []string{"checked_at", "host", "rate", "state"}) {
+		t.Errorf("source keys %v", k)
+	}
+	if m["live"] != false || m["status"] != 1.0 || m["total"] != 1000.0 || m["peers"] != 0.0 || src["host"] != "files.example.org" {
+		t.Errorf("frame %s", ev.data)
+	}
+}
+
+// A refusal travels inside a 200 stream, never as a 404.
+func TestStatsRefusalIs200(t *testing.T) {
+	quietLog(t)
+	s, _ := noStoreSeeder(t)
+	resp, ch := openStats(t, s, lsID)
+	if f := nextFrame(t, ch); resp.StatusCode != 200 || f.Source.State != classOff {
+		t.Fatalf("%d %+v", resp.StatusCode, f)
+	}
+}
+
+func TestStatsFramesOnChange(t *testing.T) {
+	quietLog(t)
+	s, _, id, _ := seedOne(t, fill(1000))
+	s.statsTick = 10 * time.Millisecond
+	clk := testClock(s)
+	_, ch := openStats(t, s, id)
+	first := nextFrame(t, ch)
+	s.checks.Wait()
+	if ev, ok := nextEvent(ch, 200*time.Millisecond); ok {
+		t.Fatalf("%s with the clock still: nothing drawn changed", ev.name)
+	}
+	clk.Add(int64(time.Second))
+	if f := nextFrame(t, ch); f == first || f.Source.State != "ok" {
+		t.Fatalf("a second on: %+v", f)
+	}
+}
+
+func TestStatsPingAndCap(t *testing.T) {
+	quietLog(t)
+	s, _, id, _ := seedOne(t, fill(1000))
+	s.statsTick = 10 * time.Millisecond
+	clk := testClock(s)
+	_, ch := openStats(t, s, id)
+	nextFrame(t, ch)
+	clk.Add(int64(statsPing))
+	nextNamed(t, ch, "ping")
+	clk.Add(int64(statsMax))
+	for deadline := time.After(2 * time.Second); ; {
+		select {
+		case ev, open := <-ch:
+			if !open {
+				return
+			}
+			if strings.Contains(ev.data, `"status":3`) {
+				t.Fatal("status 3 at the cap: that frame is the pod's shutdown")
+			}
+		case <-deadline:
+			t.Fatal("the stream outlived 30 minutes")
+		}
+	}
+}
+
+// Review Focus 4.
+func TestStatsLeavesReadsAlone(t *testing.T) {
+	quietLog(t)
+	data := fill(6 << 20)
+	s, dataDir, id, _ := seedOne(t, data)
+	readAll(t, s, id, data)
+	waitFetches(t, s)
+	dir := linkDir(t, dataDir, id)
+	past := ageTouch(t, dir)
+	s.busyPerID, s.statsTick = 1, 10*time.Millisecond
+	clk := testClock(s)
+	_, ch := openStats(t, s, id)
+	if f := nextFrame(t, ch); f.Completed != 6<<20 {
+		t.Fatalf("%+v", f)
+	}
+	clk.Add(int64(statsPing))
+	nextNamed(t, ch, "ping") // frames were computed past the clock's move
+	if fi, err := os.Stat(dir + ".touch"); err != nil || !fi.ModTime().Equal(past) {
+		t.Fatalf(".touch %v: an open page would keep the cleaner off the dir", err)
+	}
+	if rec := serve(s, linkReq(http.MethodGet, id, "b.mp4", "bytes=0-9")); rec.Code != 206 {
+		t.Fatalf("a read beside a stats stream: %d, want 206 (the stream took one of busyPerID)", rec.Code)
+	}
+}
+
+// Review Focus 5.
+func TestStatsReleasesEntry(t *testing.T) {
+	quietLog(t)
+	s, _, id, _ := seedOne(t, fill(1000))
+	r1, ch1 := openStats(t, s, id)
+	r2, ch2 := openStats(t, s, id)
+	nextFrame(t, ch1)
+	nextFrame(t, ch2)
+	s.statsMu.Lock()
+	n, refs := len(s.stats), s.stats[id].refs
+	s.statsMu.Unlock()
+	if n != 1 || refs != 2 {
+		t.Fatalf("%d entries, %d refs; want 1, 2", n, refs)
+	}
+	_ = r1.Body.Close()
+	_ = r2.Body.Close()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		s.statsMu.Lock()
+		n = len(s.stats)
+		s.statsMu.Unlock()
+		if n == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d entries 5 s after the streams closed: their checks would go on", n)
 		}
 	}
 }

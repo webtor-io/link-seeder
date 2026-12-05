@@ -2,6 +2,10 @@ package services
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -10,11 +14,17 @@ import (
 	"sync"
 	"time"
 
+	logrusmiddleware "github.com/bakins/logrus-middleware"
 	"github.com/webtor-io/torrent-store/links"
 )
 
 // rateWindow is how many whole seconds source.rate is the mean of.
 const rateWindow = 5
+
+const (
+	statsPing = 10 * time.Second // an event: ping
+	statsMax  = 30 * time.Minute // a stream's life
+)
 
 // rxSecond is the bytes read from the source in unix second sec.
 type rxSecond struct{ sec, n int64 }
@@ -230,4 +240,70 @@ func (s *LinkSeeder) cached(l *link) int64 {
 		}
 	}
 	return sum
+}
+
+// unwrapWriter is the writer under the access log's, which has no Flush of
+// its own (torrent-web-seeder stat_web.go:31-39).
+func unwrapWriter(w http.ResponseWriter) http.ResponseWriter {
+	if h, ok := w.(*logrusmiddleware.Handler); ok {
+		return h.ResponseWriter
+	}
+	return w
+}
+
+// writeFrame writes f as a statupdate event.
+func writeFrame(w io.Writer, f statFrame) error {
+	b, err := json.Marshal(f)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, "event: statupdate\ndata: %s\n\n", b)
+	return err
+}
+
+// serveStats answers ?stats of id: 200 and an SSE stream of its frame, at
+// once and then on a change (checked every statsTick), a ping every
+// statsPing, until the client leaves or statsMax. A refusal is a frame too,
+// never a 404: web-ui reads a 404 as cached whole.
+func (s *LinkSeeder) serveStats(w http.ResponseWriter, r *http.Request, id string) {
+	flush := func() {}
+	if f, ok := unwrapWriter(w).(http.Flusher); ok {
+		flush = f.Flush
+	}
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache, no-store, no-transform")
+	h.Set("X-Accel-Buffering", "no") // THP does not set it, and nginx would hold the frames
+	w.WriteHeader(http.StatusOK)
+	e := s.openStat(id)
+	defer s.closeStat(id)
+	tick := time.NewTicker(s.statsTick)
+	defer tick.Stop()
+	start := s.now()
+	pinged, last, sent := start, statFrame{}, false
+	for {
+		now := s.now()
+		if f := s.frameOf(e); !sent || f != last { // the first frame goes out at once
+			if writeFrame(w, f) != nil {
+				return
+			}
+			last, sent = f, true
+			flush()
+		}
+		if now.Sub(pinged) >= statsPing {
+			if _, err := fmt.Fprintf(w, "event: ping\ndata: %d\n\n", now.Unix()); err != nil {
+				return
+			}
+			pinged = now
+			flush()
+		}
+		if now.Sub(start) >= statsMax {
+			return
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-tick.C:
+		}
+	}
 }

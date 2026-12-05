@@ -57,6 +57,7 @@ type LinkSeeder struct {
 	budget       int64 // bytes of chunks one ID keeps on disk; 0: no ceiling
 	busyPerID    int
 	chunkTimeout time.Duration
+	statsTick    time.Duration // how often a stats stream looks for a new frame
 	stop         chan struct{} // closed by Close: Serve's sweeps end
 	now          func() time.Time
 	budgets      budgets
@@ -91,6 +92,7 @@ func NewLinkSeeder(c *cli.Context, tom *TouchMap, lsm *LinkStoreMap, src *source
 		budget:       budget,
 		busyPerID:    busyPerID,
 		chunkTimeout: chunkTimeout,
+		statsTick:    time.Second,
 		stop:         make(chan struct{}),
 		now:          time.Now,
 		inflight:     map[string]int{},
@@ -121,7 +123,10 @@ func (s *LinkSeeder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	switch {
-	case q.Has("stats"), q.Has("done"):
+	case q.Has("stats"):
+		s.serveStats(w, r, id)
+		return
+	case q.Has("done"):
 		mt.requests.WithLabelValues("not_found").Inc()
 		http.NotFound(w, r)
 		return

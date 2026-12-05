@@ -102,6 +102,18 @@ func testTouchMap(t *testing.T, dir string) *TouchMap {
 	return NewTouchMap(testContext(t, dir))
 }
 
+// noStoreSeeder is a seeder without a store (TORRENT_STORE_SERVICE_HOST not
+// set) over DATA_DIR data.
+func noStoreSeeder(t *testing.T) (s *LinkSeeder, data string) {
+	t.Helper()
+	data = t.TempDir()
+	s, err := NewLinkSeeder(testContext(t, data), testTouchMap(t, data), nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, data
+}
+
 // quietLog keeps the log out of the test's output until the test ends.
 func quietLog(t *testing.T) {
 	t.Helper()

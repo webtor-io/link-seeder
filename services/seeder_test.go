@@ -28,18 +28,13 @@ func TestQueries(t *testing.T) {
 		ctype, body  string
 		linkErr      string
 	}{
-		{"stats", "/" + lsID + "/b.mp4?stats", 404, "", "", ""},
 		{"warmup", "/" + lsID + "/b.mp4?warmup", 200, "text/event-stream", "", ""},
 		{"done", "/" + lsID + "/b.mp4?done", 404, "", "", ""},
 		{"read", "/" + lsID + "/b.mp4", 424, "", "", "off"},
 		{"read by header", "/b.mp4", 424, "", "", "off"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			data := t.TempDir()
-			s, err := NewLinkSeeder(testContext(t, data), testTouchMap(t, data), nil, nil, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
+			s, data := noStoreSeeder(t)
 			r := httptest.NewRequest(http.MethodGet, c.target, nil)
 			r.Header.Set("X-Info-Hash", lsID)
 			rec := serve(s, r)
@@ -151,7 +146,15 @@ func TestNotLinkClass(t *testing.T) {
 	torrent := linkReq(http.MethodGet, "0123456789abcdef0123456789abcdef01234567", "b.mp4", "")
 	hop := linkReq(http.MethodGet, id, "b.mp4", "")
 	hop.Header.Set(hopHeader, "1")
-	for name, r := range map[string]*http.Request{"torrent ID": torrent, "hop": hop} {
+	statsReq := func(id string) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "/?stats=true", nil)
+		r.Header.Set("X-Info-Hash", id)
+		return r
+	}
+	statsHop := statsReq(id)
+	statsHop.Header.Set(hopHeader, "1")
+	for name, r := range map[string]*http.Request{"torrent ID": torrent, "hop": hop,
+		"stats of a torrent ID": statsReq("0123456789abcdef0123456789abcdef01234567"), "stats with hop": statsHop} {
 		if rec := serve(s, r); rec.Code != 404 || rec.Header().Get("X-Link-Error") != "refused" {
 			t.Errorf("%s: %d %q", name, rec.Code, rec.Header().Get("X-Link-Error"))
 		}
@@ -164,7 +167,7 @@ func TestNotLinkClass(t *testing.T) {
 func TestQueriesNoVerdict(t *testing.T) {
 	quietLog(t)
 	s, _, pulls := newTestSeeder(t, nil, nil)
-	for q, code := range map[string]int{"stats": 404, "warmup": 200, "done": 404} {
+	for q, code := range map[string]int{"warmup": 200, "done": 404} {
 		r := httptest.NewRequest(http.MethodGet, "/"+lsID+"/b.mp4?"+q, nil)
 		r.Header.Set("X-Info-Hash", lsID)
 		rec := serve(s, r)
