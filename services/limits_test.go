@@ -391,6 +391,33 @@ func TestSessionBudget(t *testing.T) {
 			t.Fatalf("budget of a 1 MiB key: %+v", e)
 		}
 	})
+	// The decay closes the gap once: a refund or a send landing after it
+	// does not count the same bytes again, while bytes really sent keep
+	// their credit.
+	t.Run("refund after decay", func(t *testing.T) {
+		var b budgets
+		now := time.Now()
+		b.now = func() time.Time { return now }
+		b.take("s", 4<<20)
+		now = now.Add(5 * time.Second) // the decay closes the 4 MiB gap
+		b.refund("s", 4<<20)           // the download was cut with 0 bytes written
+		if b.take("s", sessionSlack+4<<20) {
+			t.Fatal("take slack + 4 MiB after a refund that landed after the decay: true, the gap went below zero")
+		}
+		b.take("t", 4<<20)
+		now = now.Add(5 * time.Second)
+		b.sent("t", 4<<20)
+		if b.take("t", sessionSlack+1) {
+			t.Fatal("take slack + 1 after the decay and the send of the same 4 MiB: true")
+		}
+		// 4 MiB of cache sent past what the source gave: that credit stays.
+		b.take("c", 1)
+		b.sent("c", 4<<20)
+		b.refund("c", 1)
+		if !b.take("c", sessionSlack+4<<20) {
+			t.Fatal("take slack + 4 MiB after 4 MiB sent: false")
+		}
+	})
 	// A refused take is no move: a session refused for an hour goes.
 	t.Run("refused swept", func(t *testing.T) {
 		var b budgets

@@ -61,9 +61,11 @@ func (s *slots) try(site string) (release func(), ok bool) {
 	}), true
 }
 
-// budget is a session's bytes asked of sources (rx) and sent to it (tx).
+// budget is a session's bytes asked of sources (rx) and sent to it (tx),
+// and the credit the decay gave it (decayed).
 type budget struct {
-	rx, tx int64
+	rx, tx  int64
+	decayed int64
 	at     time.Time // the last move: a take that passed, a refund, a send
 	closed time.Time // when the gap last closed by sessionDecay
 }
@@ -84,15 +86,19 @@ func (b *budgets) clock() time.Time {
 	return time.Now()
 }
 
-// get is key's budget, its gap rx − tx closed by sessionDecay a second
-// since it last was, never below zero, or nil; under b.mu.
+// get is key's budget, its gap rx − tx − decayed closed by sessionDecay a
+// second since it last was, or nil; under b.mu. The decay never takes the
+// gap below zero: a refund or a send since it last ran first cuts its
+// credit to what the gap rx − tx still is, so bytes are not credited twice,
+// while bytes really sent keep theirs.
 func (b *budgets) get(key string, now time.Time) *budget {
 	e := b.m[sha1.Sum([]byte(key))]
 	if e == nil {
 		return nil
 	}
-	if gap, d := e.rx-e.tx, now.Sub(e.closed); gap > 0 && d > 0 {
-		e.tx += min(gap, int64(d.Seconds()*sessionDecay))
+	e.decayed = min(e.decayed, max(0, e.rx-e.tx))
+	if gap, d := e.rx-e.tx-e.decayed, now.Sub(e.closed); gap > 0 && d > 0 {
+		e.decayed += min(gap, int64(d.Seconds()*sessionDecay))
 	}
 	e.closed = now
 	return e
@@ -116,7 +122,7 @@ func (b *budgets) take(key string, n int64) bool {
 		e = &budget{at: now, closed: now}
 		b.m[sha1.Sum([]byte(key))] = e
 	}
-	if e.rx+n > e.tx+sessionSlack {
+	if e.rx+n > e.tx+e.decayed+sessionSlack {
 		return false // no move: a session refused for budgetIdle goes with the sweep
 	}
 	e.rx += n

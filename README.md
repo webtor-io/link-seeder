@@ -110,7 +110,10 @@ the dir and every chunk download.
   shared by every request of it without either) may have asked sources for
   at most 16 MiB more than it was sent; the gap closes by 1 MiB a second,
   never below zero, so a viewer who seeks or reads unaligned ranges is not
-  held, and one walking chunks gets at most 1 MiB/s past what it is sent. A
+  held, and one walking chunks gets at most 1 MiB/s past what it is sent.
+  The decay's credit is kept apart from the bytes sent: a refund or a send
+  after it cuts the credit to what the gap still is, so the same bytes are
+  not credited twice, while bytes really sent (from disk too) keep theirs. A
   budget is made by the first request that asks a source, kept by the sha1
   of its key, at most 100 000 on a pod (a new one past it drops the one
   that moved longest ago). A new chunk download or exact read counts its
