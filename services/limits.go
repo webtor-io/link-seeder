@@ -1,6 +1,7 @@
 package services
 
 import (
+	"crypto/sha1"
 	"net/http"
 	"sync"
 	"time"
@@ -20,6 +21,9 @@ const (
 	sessionSlack = 16 << 20
 	// budgetIdle is how long a session's budget is kept without a move.
 	budgetIdle = time.Hour
+	// budgetsMax is how many sessions' budgets a pod keeps; a new one past it
+	// drops the one that moved longest ago.
+	budgetsMax = 100000
 )
 
 // slots counts the requests to sources open on the pod, by site.
@@ -61,32 +65,39 @@ type budget struct {
 	at     time.Time // the last move
 }
 
-// budgets are the sessions' budgets; the zero value is ready.
+// budgets are the sessions' budgets by sha1 of the session key, so a key's
+// length costs nothing; the zero value is ready.
 type budgets struct {
 	mu sync.Mutex
-	m  map[string]*budget
+	m  map[[sha1.Size]byte]*budget
 }
 
-// get is key's budget, made if new and marked as moved; under b.mu.
+// get is key's budget marked as moved, or nil; under b.mu.
 func (b *budgets) get(key string) *budget {
-	if b.m == nil {
-		b.m = map[string]*budget{}
+	e := b.m[sha1.Sum([]byte(key))]
+	if e != nil {
+		e.at = time.Now()
 	}
-	e := b.m[key]
-	if e == nil {
-		e = &budget{}
-		b.m[key] = e
-	}
-	e.at = time.Now()
 	return e
 }
 
 // take reports whether the session key may ask a source for n bytes more,
-// and counts them if so: at most sessionSlack beyond what it was sent.
+// and counts them if so: at most sessionSlack beyond what it was sent. Only
+// take makes a budget.
 func (b *budgets) take(key string, n int64) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	e := b.get(key)
+	if e == nil {
+		if b.m == nil {
+			b.m = map[[sha1.Size]byte]*budget{}
+		}
+		if len(b.m) >= budgetsMax {
+			b.dropOldest()
+		}
+		e = &budget{at: time.Now()}
+		b.m[sha1.Sum([]byte(key))] = e
+	}
 	if e.rx+n > e.tx+sessionSlack {
 		return false
 	}
@@ -94,19 +105,38 @@ func (b *budgets) take(key string, n int64) bool {
 	return true
 }
 
+// dropOldest drops the budget that moved longest ago; under b.mu.
+// ponytail: a scan of budgetsMax entries per new session once full; a heap
+// by at if floods of sessions show.
+func (b *budgets) dropOldest() {
+	var old [sha1.Size]byte
+	var at time.Time
+	for k, e := range b.m {
+		if at.IsZero() || e.at.Before(at) {
+			old, at = k, e.at
+		}
+	}
+	delete(b.m, old)
+}
+
 // refund gives back n bytes taken for a request that was refused before
-// they came.
+// they came; a session without a budget has nothing to give back.
 func (b *budgets) refund(key string, n int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.get(key).rx -= n
+	if e := b.get(key); e != nil {
+		e.rx -= n
+	}
 }
 
-// sent counts n bytes sent to the session key.
+// sent counts n bytes sent to the session key, if it has a budget: one that
+// never asked a source has nothing to count against.
 func (b *budgets) sent(key string, n int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.get(key).tx += n
+	if e := b.get(key); e != nil {
+		e.tx += n
+	}
 }
 
 // sweep drops the budgets that have not moved for budgetIdle.
@@ -120,14 +150,14 @@ func (b *budgets) sweep(now time.Time) {
 	}
 }
 
-// sessionKey is the budget of r: THP's X-Session-ID, else the user's, else
-// the one budget of everyone without either.
-func sessionKey(r *http.Request) string {
+// sessionKey is the budget of r, a read of link id: THP's X-Session-ID, else
+// the user's, else the one budget of everyone reading id without either.
+func sessionKey(r *http.Request, id string) string {
 	if s := r.Header.Get("X-Session-ID"); s != "" {
 		return s
 	}
 	if u := r.Header.Get("X-Uid"); u != "" {
 		return "uid:" + u
 	}
-	return "anon"
+	return "anon:" + id
 }

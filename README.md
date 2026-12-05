@@ -90,9 +90,11 @@ the dir.
 - A chunk download or an exact read lasts at most 30 s from its start:
   until the source's answer passed its checks that is `424 unreachable`,
   after it a cut, and the temp file is removed.
-- A session (`X-Session-ID`, else `X-Uid`, else one budget shared by every
-  request without either) may have asked sources for at most 16 MiB more
-  than it was sent. A new chunk download or exact read counts its length
+- A session (`X-Session-ID`, else `X-Uid`, else one budget per link ID
+  shared by every request of it without either) may have asked sources for
+  at most 16 MiB more than it was sent. A budget is made by the first
+  request that asks a source, kept by the sha1 of its key, at most 100 000
+  on a pod (a new one past it drops the one that moved longest ago). A new chunk download or exact read counts its length
   when it starts; joining a running download, a read from disk, fp's tail
   and the check count nothing. A download refused before its answer passed
   its checks (by the source, or by chunk 0's fp: its tail refused or cut,

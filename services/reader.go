@@ -53,7 +53,7 @@ func (lr *linkReader) prime(start, end int64, exact bool) string {
 	}
 	if exact {
 		// Within the session's budget and chunkTimeout from its start.
-		session, n := sessionKey(lr.r), end-start+1
+		session, n := sessionKey(lr.r, lr.l.ID), end-start+1
 		if !lr.s.budgets.take(session, n) {
 			return classBusy
 		}

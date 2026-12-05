@@ -80,7 +80,7 @@ func (s *LinkSeeder) join(l *link, r *http.Request, dir string, n int64) (*chunk
 		f.readers++
 		return f, nil
 	}
-	size, session := chunkLen(l.Src.Size, n), sessionKey(r)
+	size, session := chunkLen(l.Src.Size, n), sessionKey(r, l.ID)
 	if !s.budgets.take(session, size) {
 		return nil, errBudget
 	}

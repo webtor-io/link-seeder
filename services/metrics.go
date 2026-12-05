@@ -149,7 +149,7 @@ func (lr *linkReader) sent(f *chunkFetch, n int) {
 	if n <= 0 {
 		return
 	}
-	session := sessionKey(lr.r)
+	session := sessionKey(lr.r, lr.l.ID)
 	switch {
 	case f == nil: // the exact read, the viewer's own
 		mt.bytes.WithLabelValues("tx", "source", "self").Add(float64(n))

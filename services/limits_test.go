@@ -2,6 +2,7 @@ package services
 
 import (
 	"bytes"
+	"crypto/sha1"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -274,11 +276,14 @@ func TestSessionBudget(t *testing.T) {
 	quietLog(t)
 	t.Run("unit", func(t *testing.T) {
 		var b budgets
-		b.sent("s", 1<<20)
-		if !b.take("s", 17<<20) {
-			t.Fatal("take 17 MiB after 1 MiB sent: false")
+		if !b.take("s", 16<<20) {
+			t.Fatal("take 16 MiB: false")
 		}
-		if b.take("s", 1) {
+		b.sent("s", 1<<20)
+		if !b.take("s", 1<<20) {
+			t.Fatal("take 17 MiB in all after 1 MiB sent: false")
+		}
+		if b.take("s", 1) { // the control of 2.23: 1 MiB sent, 17 MiB from the source
 			t.Fatal("take 1 byte over the slack: true")
 		}
 		if !b.take("t", sessionSlack) {
@@ -296,10 +301,39 @@ func TestSessionBudget(t *testing.T) {
 		if len(b.m) != 0 {
 			t.Fatalf("%d budgets after 61 min, want 0", len(b.m))
 		}
+		// Only take makes a budget: a send or refund to an unknown session
+		// leaves nothing behind.
+		b.sent("u", 1<<20)
+		b.refund("v", 1<<20)
+		if len(b.m) != 0 {
+			t.Fatalf("%d budgets after a send and a refund, want 0", len(b.m))
+		}
+		// The key is its sha1: a long one is kept in 20 bytes.
+		long := strings.Repeat("x", 1<<20)
+		b.take(long, 1)
+		if e := b.m[sha1.Sum([]byte(long))]; e == nil || e.rx != 1 {
+			t.Fatalf("budget of a 1 MiB key: %+v", e)
+		}
+	})
+	// At most budgetsMax budgets: a new session drops the one that moved
+	// longest ago.
+	t.Run("max", func(t *testing.T) {
+		var b budgets
+		b.take("first", 1)
+		b.m[sha1.Sum([]byte("first"))].at = time.Now().Add(-time.Minute)
+		for i := 1; i < budgetsMax; i++ {
+			b.take(strconv.Itoa(i), 1)
+		}
+		b.take("new", 1)
+		_, first := b.m[sha1.Sum([]byte("first"))]
+		_, fresh := b.m[sha1.Sum([]byte("new"))]
+		if len(b.m) != budgetsMax || first || !fresh {
+			t.Fatalf("%d budgets, the oldest kept %v, the new one kept %v; want %d, false, true", len(b.m), first, fresh, budgetsMax)
+		}
 	})
 	t.Run("key", func(t *testing.T) {
 		for _, c := range []struct{ sid, uid, want string }{
-			{"S", "u1", "S"}, {"", "u1", "uid:u1"}, {"", "", "anon"},
+			{"S", "u1", "S"}, {"", "u1", "uid:u1"}, {"", "", "anon:" + lsID},
 		} {
 			r := httptest.NewRequest(http.MethodGet, "/", nil)
 			if c.sid != "" {
@@ -308,7 +342,7 @@ func TestSessionBudget(t *testing.T) {
 			if c.uid != "" {
 				r.Header.Set("X-Uid", c.uid)
 			}
-			if got := sessionKey(r); got != c.want {
+			if got := sessionKey(r, lsID); got != c.want {
 				t.Errorf("X-Session-ID %q X-Uid %q: %q, want %q", c.sid, c.uid, got, c.want)
 			}
 		}
@@ -345,6 +379,29 @@ func TestSessionBudget(t *testing.T) {
 	})
 	// Exact reads count too: a client gone before the first byte is sent
 	// nothing, so 64 × 256 KiB is its slack.
+	// Readers without a session or a user share a budget per ID, not one
+	// for the pod.
+	t.Run("anonymous", func(t *testing.T) {
+		a, descA := mkGen(t, srcURL, size)
+		b, descB := mkGen(t, "http://files.example.org/c.mp4", size)
+		s, _, _ := newTestSeeder(t, map[string]http.Handler{"files.example.org:80": &genSource{size: size}}, map[string][]byte{a: descA, b: descB})
+		exact := func(id string) string {
+			w := &goneWriter{h: http.Header{}}
+			s.ServeHTTP(w, linkReq(http.MethodGet, id, "b.mp4", fmt.Sprintf("bytes=0-%d", exactMax-1)))
+			return w.h.Get("X-Link-Error")
+		}
+		for i := range 64 { // a client gone before the first byte: 64 × 256 KiB is the slack
+			if class := exact(a); class != "" {
+				t.Fatalf("read %d of A: %q", i+1, class)
+			}
+		}
+		if class := exact(b); class != "" {
+			t.Fatalf("anonymous read of B after A's budget is spent: %q, want served", class)
+		}
+		if class := exact(a); class != "busy" {
+			t.Fatalf("anonymous read of A: %q, want busy", class)
+		}
+	})
 	t.Run("exact reads", func(t *testing.T) {
 		id, desc := mkGen(t, srcURL, size)
 		s, _, _ := newTestSeeder(t, map[string]http.Handler{"files.example.org:80": &genSource{size: size}}, map[string][]byte{id: desc})
@@ -393,7 +450,7 @@ func TestSessionBudget(t *testing.T) {
 			isBusy(t, fmt.Sprintf("read %d, tail refused", i+1), read(s, id, "F", "bytes=0-"))
 		}
 		s.budgets.mu.Lock()
-		rx := s.budgets.m["F"].rx
+		rx := s.budgets.m[sha1.Sum([]byte("F"))].rx
 		s.budgets.mu.Unlock()
 		if head, _ := fpEdges(size); rx != 5*head {
 			t.Fatalf("session F asked sources for %d bytes, want 5 heads of %d", rx, head)
