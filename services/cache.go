@@ -43,6 +43,16 @@ func chunkLen(size, n int64) int64 {
 	return min((n+1)*chunkSize, size) - n*chunkSize
 }
 
+// chunkCount is the number of chunks of a file of size bytes, for any size
+// the source names.
+func chunkCount(size int64) int64 {
+	n := size / chunkSize
+	if size%chunkSize != 0 {
+		n++
+	}
+	return n
+}
+
 // keep reports whether a download of l starting for r is renamed into its
 // chunk once complete: the cache is on, the read is not Vault's (its pledge
 // must not put a whole file on the shard), the source allows storing, and

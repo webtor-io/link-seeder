@@ -40,6 +40,55 @@ type statFrame struct {
 	Status    int        `json:"status"`
 	Live      bool       `json:"live"`
 	Source    sourceStat `json:"source"`
+	// chunks is the file's chunks a read would take from the node's disk
+	// (cached), one byte a chunk, '1' or '0'; "" while the size is not known
+	// or past maxPieces chunks. Not sent as is: each stream sends it as
+	// pieces, a diff of its own.
+	chunks string
+}
+
+// maxPieces is the most chunks a frame's pieces go to: a 256 GiB file, a
+// first frame of ~3 MB, as the seeder's of 64k pieces. The size is the
+// source's word, and the bitmap and the first frame grow with it; a larger
+// file has no pieces, web-ui draws its divider.
+// ponytail: a cap, not a coarser bar; cells of several chunks if files over
+// 256 GiB turn up.
+const maxPieces = 1 << 16
+
+// noChunks is the chunks of a file of size bytes, none complete: "" past
+// maxPieces.
+func noChunks(size int64) string {
+	if n := chunkCount(size); n <= maxPieces {
+		return strings.Repeat("0", int(n))
+	}
+	return ""
+}
+
+// piece is one chunk of the file in a frame's pieces, in the seeder's form
+// (torrent-web-seeder proto Piece): priority is always 0, none.
+type piece struct {
+	Position int64 `json:"position"`
+	Complete bool  `json:"complete"`
+	Priority int   `json:"priority"`
+}
+
+// statMsg is a frame as a stream sends it: with the pieces of the chunks
+// that changed since its last frame.
+type statMsg struct {
+	statFrame
+	Pieces []piece `json:"pieces"`
+}
+
+// pieces are the chunks whose state in chunks is not the one in last, the
+// chunks of a stream's last frame: every chunk after "".
+func pieces(chunks, last string) []piece {
+	var ps []piece
+	for n := range len(chunks) {
+		if n >= len(last) || chunks[n] != last[n] {
+			ps = append(ps, piece{Position: int64(n), Complete: chunks[n] == '1'})
+		}
+	}
+	return ps
 }
 
 // sourceStat is the frame's word on the link's source.
@@ -159,8 +208,11 @@ func (s *LinkSeeder) frameOf(e *linkStat) statFrame {
 	}
 	if e.store != "" {
 		f.Source.State = e.store
+		if e.l != nil {
+			f.chunks = noChunks(e.l.Src.Size)
+		}
 	} else {
-		f.Completed = s.cached(e.l)
+		f.Completed, f.chunks = s.cached(e.l)
 		if now.Sub(e.answerAt) >= confirmEvery {
 			s.watchCheck(e.l)
 		}
@@ -209,22 +261,24 @@ func hostOf(l *link) string {
 	return u.Hostname()
 }
 
-// cached is the bytes of l's chunks on the node's disk a read would take:
-// of l's version, whole and fresh; 0 while the cache is off. It neither
-// makes, locks nor touches the dir, and counts no cache metric.
-func (s *LinkSeeder) cached(l *link) int64 {
+// cached is l's chunks on the node's disk a read would take: of l's
+// version, whole and fresh; none while the cache is off. sum is their bytes,
+// done one byte a chunk of the file, '1' for them, else '0' ("" past
+// maxPieces). It neither makes, locks nor touches the dir, and counts no
+// cache metric.
+func (s *LinkSeeder) cached(l *link) (sum int64, done string) {
+	count, bits := chunkCount(l.Src.Size), []byte(noChunks(l.Src.Size))
 	if s.cache.Off() {
-		return 0
+		return 0, string(bits)
 	}
 	dir, err := GetDir(s.tom.p, l.ID)
 	if err != nil {
-		return 0
+		return 0, string(bits)
 	}
 	ents, err := os.ReadDir(filepath.Join(dir, "link"))
 	if err != nil {
-		return 0
+		return 0, string(bits)
 	}
-	var sum int64
 	for _, e := range ents {
 		num, ok := strings.CutPrefix(e.Name(), l.VK8+".")
 		if !ok {
@@ -232,14 +286,17 @@ func (s *LinkSeeder) cached(l *link) int64 {
 		}
 		// Unsigned and 63 bits: no name reads as a negative chunk.
 		n, err := strconv.ParseUint(num, 10, 63)
-		if err != nil {
+		if err != nil || n >= uint64(count) {
 			continue
 		}
 		if fi, err := e.Info(); err == nil && s.fresh(l, int64(n), fi) {
 			sum += chunkLen(l.Src.Size, int64(n))
+			if len(bits) > 0 {
+				bits[n] = '1'
+			}
 		}
 	}
-	return sum
+	return sum, string(bits)
 }
 
 // unwrapWriter is the writer under the access log's, which has no Flush of
@@ -251,9 +308,9 @@ func unwrapWriter(w http.ResponseWriter) http.ResponseWriter {
 	return w
 }
 
-// writeFrame writes f as a statupdate event.
-func writeFrame(w io.Writer, f statFrame) error {
-	b, err := json.Marshal(f)
+// writeFrame writes f as a statupdate event with pieces ps.
+func writeFrame(w io.Writer, f statFrame, ps []piece) error {
+	b, err := json.Marshal(statMsg{f, ps})
 	if err != nil {
 		return err
 	}
@@ -284,8 +341,10 @@ func (s *LinkSeeder) serveStats(w http.ResponseWriter, r *http.Request, id strin
 	pinged, last, sent := start, statFrame{}, false
 	for {
 		now := s.now()
-		if f := s.frameOf(e); !sent || f != last { // the first frame goes out at once
-			if writeFrame(w, f) != nil {
+		// The first frame goes out at once, and a change of chunks alone is a
+		// change: the frame carries the stream's own diff of them.
+		if f := s.frameOf(e); !sent || f != last {
+			if writeFrame(w, f, pieces(f.chunks, last.chunks)) != nil {
 				return
 			}
 			last, sent = f, true
@@ -305,7 +364,7 @@ func (s *LinkSeeder) serveStats(w http.ResponseWriter, r *http.Request, id strin
 		case <-r.Context().Done():
 			return
 		case <-s.statsDone:
-			if writeFrame(w, statFrame{Status: 3}) == nil {
+			if writeFrame(w, statFrame{Status: 3}, nil) == nil {
 				flush()
 			}
 			return
