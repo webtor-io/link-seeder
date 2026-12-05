@@ -1,6 +1,7 @@
 package services
 
 import (
+	"context"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -8,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/webtor-io/torrent-store/links"
 )
 
 // rateWindow is how many whole seconds source.rate is the mean of.
@@ -116,8 +119,10 @@ func (s *LinkSeeder) rate(e *linkStat) int64 {
 }
 
 // frameOf is e's frame, computed at most once a second. A refusal of the
-// store is asked again only after linkStoreTTL, and with one the disk is not
-// looked at.
+// store is asked again only after linkStoreTTL, and with one neither the disk
+// nor the source is looked at. Else the source is checked once its last
+// answer on the pod, a read's or a check's, a refusal too, is confirmEvery
+// old; the frame does not wait for the check.
 func (s *LinkSeeder) frameOf(e *linkStat) statFrame {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -146,9 +151,43 @@ func (s *LinkSeeder) frameOf(e *linkStat) statFrame {
 		f.Source.State = e.store
 	} else {
 		f.Completed = s.cached(e.l)
+		if now.Sub(e.answerAt) >= confirmEvery {
+			s.watchCheck(e.l)
+		}
 	}
 	e.at, e.frame = now, f
 	return f
+}
+
+// watchCheck starts a stats stream's check of l's source, counted kind
+// watch, on a deadline of its own (s.chunkTimeout, as fpChecked's): unless
+// one is in progress on the pod, whichever stream started it, or no slot of
+// the pod or l's site is free (the check waits, the state stays).
+// ponytail: checks at once on a pod are bounded only by the slots (64 a pod,
+// 16 a site) and the IDs with a stream open; a ceiling of their own if
+// kind="watch" on stage shows them taking slots from reads.
+func (s *LinkSeeder) watchCheck(l *link) {
+	if !s.src.slots.free(links.Site(hostOf(l))) {
+		return
+	}
+	s.mu.Lock()
+	out := s.watching[l.ID]
+	s.watching[l.ID] = true
+	s.mu.Unlock()
+	if out {
+		return
+	}
+	dir, _ := GetDir(s.tom.p, l.ID)
+	s.checks.Add(1)
+	go func() {
+		defer s.checks.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), s.chunkTimeout)
+		defer cancel()
+		s.askVersion(ctx, "watch", l, dir) // its answer is kept before the mark goes
+		s.mu.Lock()
+		delete(s.watching, l.ID)
+		s.mu.Unlock()
+	}()
 }
 
 // hostOf is the host of l's source.

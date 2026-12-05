@@ -18,7 +18,7 @@ var (
 	requestOutcomes = []string{"ok", "not_found", "overloaded", "method", "error",
 		classBlocked, classOff, classRefused, classVerdict, classBusy, classGone, classDenied,
 		classChanged, classNoRange, classUnreachable}
-	upstreamKinds    = []string{"chunk", "exact", "check", "head", "tail"}
+	upstreamKinds    = []string{"chunk", "exact", "check", "head", "tail", "watch"}
 	upstreamOutcomes = []string{"ok", classGone, classDenied, classChanged, classNoRange,
 		classRefused, classOff, classUnreachable, classBusy}
 	chunkOps  = []string{"hit", "miss", "write", "skip", "drop"}

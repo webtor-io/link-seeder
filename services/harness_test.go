@@ -104,10 +104,11 @@ func newTestSeeder(t *testing.T, routes map[string]http.Handler, descs map[strin
 	t.Helper()
 	dataDir = t.TempDir()
 	// After the sources are closed, before dataDir goes: a download that
-	// outlived its readers is over.
+	// outlived its readers, and a stream's check of its source, are over.
 	t.Cleanup(func() {
 		if s != nil {
 			waitFetches(t, s)
+			s.checks.Wait()
 		}
 	})
 	addrs := map[string]string{}

@@ -5,11 +5,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pkg/errors"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/webtor-io/torrent-store/links"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -152,6 +155,7 @@ func TestStatsFrame(t *testing.T) {
 	e := s.openStat(id)
 	defer s.closeStat(id)
 	first := s.frameOf(e)
+	s.checks.Wait() // the check it started answers at t0
 	if want := (statFrame{Total: 6 << 20, Status: 1, Source: sourceStat{Host: "files.example.org"}}); first != want {
 		t.Fatalf("first frame %+v, want %+v", first, want)
 	}
@@ -255,7 +259,11 @@ func TestStatsBanWhileOpen(t *testing.T) {
 	if f.Source.State != classBlocked || f.Source.Host != "files.example.org" || f.Total != 6<<20 || f.Completed != 0 {
 		t.Fatalf("after the ban %+v, want blocked, host and size kept, 0 in cache", f)
 	}
-	_ = src // Task 5 asserts the source is not asked after the ban
+	n := len(src.seen())
+	tick(s, clk, e, confirmEvery)
+	if len(src.seen()) != n {
+		t.Fatal("the source was asked after the ban")
+	}
 }
 
 // A sweep forgets the source's answer; the frame keeps it, so it does not go
@@ -280,6 +288,8 @@ func TestStatsStateOnlyForward(t *testing.T) {
 	if f := s.frameOf(e); f.Source.State != "ok" || f.Source.CheckedAt != t0.Unix() {
 		t.Fatalf("after the sweep %+v, want ok at t0", f)
 	}
+	s.checks.Wait() // the answer is 60 s old: the frame started a check
+
 	// Two answers in one instant of the clock: the frame takes the later.
 	clk.Add(int64(time.Second))
 	s.answered(context.Background(), id, "", classBusy)
@@ -290,5 +300,195 @@ func TestStatsStateOnlyForward(t *testing.T) {
 	clk.Add(int64(time.Second))
 	if f := s.frameOf(e); f.Source.State != "ok" {
 		t.Fatalf("after ok in the same instant %+v, want ok", f)
+	}
+}
+
+// zeroRanges counts the checks among a source's requests: bytes=0-0.
+func zeroRanges(seen []string) int {
+	n := 0
+	for _, r := range seen {
+		if r == "bytes=0-0" {
+			n++
+		}
+	}
+	return n
+}
+
+// tick moves clk by d, computes e's frame and waits for the check it started.
+func tick(s *LinkSeeder, clk *atomic.Int64, e *linkStat, d time.Duration) statFrame {
+	clk.Add(int64(d))
+	f := s.frameOf(e)
+	s.checks.Wait()
+	return f
+}
+
+func TestStatsCheckCadence(t *testing.T) {
+	quietLog(t)
+	s, _, id, src := seedOne(t, fill(1000))
+	clk := testClock(s)
+	t0 := s.now()
+	e := s.openStat(id)
+	defer s.closeStat(id)
+	before := testutil.ToFloat64(mt.upstream.WithLabelValues("watch", "ok"))
+	tick(s, clk, e, 0) // nothing known: the source is asked
+	if f := tick(s, clk, e, time.Second); f.Source.State != "ok" || f.Source.CheckedAt != t0.Unix() {
+		t.Fatalf("%+v, want ok at %d", f.Source, t0.Unix())
+	}
+	for range 58 { // to t0+59 s
+		tick(s, clk, e, time.Second)
+	}
+	if n := zeroRanges(src.seen()); n != 1 {
+		t.Fatalf("%d checks within 60 s, want 1", n)
+	}
+	tick(s, clk, e, time.Second) // t0+60 s
+	if n := zeroRanges(src.seen()); n != 2 {
+		t.Fatalf("%d checks at 60 s, want 2", n)
+	}
+	if d := testutil.ToFloat64(mt.upstream.WithLabelValues("watch", "ok")) - before; d != 2 {
+		t.Fatalf("upstream_requests_total{kind=watch,outcome=ok} moved %v, want 2", d)
+	}
+}
+
+// A read's own answer counts: no check for 60 s after it.
+func TestStatsCheckAfterRead(t *testing.T) {
+	quietLog(t)
+	data := fill(1000)
+	s, _, id, src := seedOne(t, data)
+	clk := testClock(s)
+	readAll(t, s, id, data)
+	e := s.openStat(id)
+	defer s.closeStat(id)
+	for range 59 {
+		tick(s, clk, e, time.Second)
+	}
+	if n := zeroRanges(src.seen()); n != 0 {
+		t.Fatalf("%d checks while a read's answer was under 60 s old", n)
+	}
+	tick(s, clk, e, time.Second)
+	if n := zeroRanges(src.seen()); n != 1 {
+		t.Fatalf("%d checks at 60 s, want 1", n)
+	}
+}
+
+func TestStatsCheckRefusal(t *testing.T) {
+	quietLog(t)
+	s, _, id, src := seedSwap(t, fill(1000))
+	src.set(statusSource(http.StatusServiceUnavailable))
+	clk := testClock(s)
+	t0 := s.now()
+	e := s.openStat(id)
+	defer s.closeStat(id)
+	tick(s, clk, e, 0)
+	if f := tick(s, clk, e, time.Second); f.Source.State != classUnreachable || f.Source.CheckedAt != t0.Unix() {
+		t.Fatalf("%+v, want unreachable at %d", f.Source, t0.Unix())
+	}
+	for range 58 {
+		tick(s, clk, e, time.Second)
+	}
+	if n := len(src.ranges()); n != 1 {
+		t.Fatalf("%d checks within 60 s, want 1: a refusal is an answer too", n)
+	}
+}
+
+// Review Focus 3: a link cached whole is watched all the same.
+func TestStatsCheckGone(t *testing.T) {
+	quietLog(t)
+	data := fill(6 << 20)
+	s, _, id, src := seedSwap(t, data)
+	readAll(t, s, id, data)
+	waitFetches(t, s) // a reader may finish before its chunk is renamed in
+	clk := testClock(s)
+	e := s.openStat(id)
+	defer s.closeStat(id)
+	if f := tick(s, clk, e, 0); f.Completed != 6<<20 || f.Source.State != "ok" {
+		t.Fatalf("%+v", f)
+	}
+	src.set(statusSource(http.StatusNotFound))
+	tick(s, clk, e, confirmEvery)
+	if f := tick(s, clk, e, time.Second); f.Source.State != classGone || f.Completed != 0 || f.Total != 6<<20 {
+		t.Fatalf("%+v, want gone and 0 in cache", f)
+	}
+}
+
+// No slot of the pod or the site: the check waits, the state stays.
+func TestStatsCheckNoSlot(t *testing.T) {
+	quietLog(t)
+	s, _, id, src := seedOne(t, fill(1000))
+	s.src.slots = newSlots(1, 1)
+	release, ok := s.src.slots.try(links.Site("files.example.org"))
+	if !ok {
+		t.Fatal("no slot")
+	}
+	clk := testClock(s)
+	e := s.openStat(id)
+	defer s.closeStat(id)
+	tick(s, clk, e, 0)
+	if f := tick(s, clk, e, time.Second); f.Source.State != "" || len(src.seen()) != 0 {
+		t.Fatalf("%+v, %d requests: with no slot free nothing is asked and nothing known", f.Source, len(src.seen()))
+	}
+	release()
+	tick(s, clk, e, time.Second)
+	if f := tick(s, clk, e, time.Second); f.Source.State != "ok" {
+		t.Fatalf("%+v after the slot came free", f.Source)
+	}
+}
+
+// One check of an ID at a time on the pod: a source that has not answered
+// gets no second one, from the next frame nor from the page opened again.
+func TestStatsCheckInFlight(t *testing.T) {
+	quietLog(t)
+	s, _, id, src := seedSwap(t, fill(1000))
+	held := make(chan struct{})
+	release := sync.OnceFunc(func() { close(held) })
+	t.Cleanup(release) // before the source closes: it waits for its handlers
+	src.set(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-held:
+		case <-r.Context().Done():
+		}
+	}))
+	clk := testClock(s)
+	e := s.openStat(id)
+	s.frameOf(e)
+	clk.Add(int64(time.Second))
+	s.frameOf(e) // the same page a second on
+	s.closeStat(id)
+	e = s.openStat(id) // the page closed and opened again
+	defer s.closeStat(id)
+	clk.Add(int64(time.Second))
+	s.frameOf(e)
+	release()
+	s.checks.Wait()
+	if n := len(src.ranges()); n != 1 {
+		t.Fatalf("%d checks of a source that had not answered, want 1", n)
+	}
+}
+
+// An ID the store refuses is never checked, though its descriptor is known.
+func TestStatsNoCheckForStoreRefusal(t *testing.T) {
+	quietLog(t)
+	for _, err := range []error{status.Error(codes.NotFound, "no link"), status.Error(codes.PermissionDenied, "banned"),
+		hostDenied("torrent-store"), status.Error(codes.Unavailable, "store down")} {
+		s, _, id, src := seedOne(t, fill(1000))
+		_, desc := mkMP4(t, fill(1000))
+		var refused atomic.Bool
+		s.lsm = newLinkStoreMap(50 * time.Millisecond)
+		s.lsm.pull = func(context.Context, string) ([]byte, error) {
+			if refused.Load() {
+				return nil, err
+			}
+			return desc, nil
+		}
+		clk := testClock(s)
+		e := s.openStat(id)
+		tick(s, clk, e, 0) // the descriptor, and a check: nothing was known
+		refused.Store(true)
+		time.Sleep(80 * time.Millisecond) // the descriptor's TTL in lsm
+		n := len(src.seen())
+		tick(s, clk, e, confirmEvery+time.Second)
+		s.closeStat(id)
+		if got := len(src.seen()) - n; got != 0 {
+			t.Errorf("%v: %d source requests for an ID the store refuses", err, got)
+		}
 	}
 }

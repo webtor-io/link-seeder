@@ -61,6 +61,7 @@ type LinkSeeder struct {
 	now          func() time.Time
 	budgets      budgets
 	hot          *hotBytes
+	checks       sync.WaitGroup // the stats streams' checks of sources in progress
 
 	mu        sync.Mutex
 	inflight  map[string]int         // answers in progress by ID
@@ -69,6 +70,7 @@ type LinkSeeder struct {
 	refused   map[string]refusal     // by ID: the source's last answer, when it refused
 	fpOK      map[string]bool        // by ID (a version): its edges matched its fp on this pod
 	fpChecks  map[string]*fpCheck    // by ID: the check of its edges in progress
+	watching  map[string]bool        // by ID: a stats stream's check of its source in progress
 	writers   map[string]writer      // by ID.number: the session that fetched the chunk
 
 	statsMu sync.Mutex
@@ -97,6 +99,7 @@ func NewLinkSeeder(c *cli.Context, tom *TouchMap, lsm *LinkStoreMap, src *source
 		refused:      map[string]refusal{},
 		fpOK:         map[string]bool{},
 		fpChecks:     map[string]*fpCheck{},
+		watching:     map[string]bool{},
 		writers:      map[string]writer{},
 		stats:        map[string]*linkStat{},
 		hot:          newHotBytes(mt.hotBytes),

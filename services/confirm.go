@@ -33,7 +33,14 @@ func (s *LinkSeeder) confirm(ctx context.Context, l *link, dir string) string {
 	}
 	// ponytail: reads of an ID that go stale together each ask the source;
 	// a per-ID singleflight if 2.19 shows more than one check a minute.
-	resp, class := s.src.fetch(ctx, "check", l.Src, 0, 0)
+	return s.askVersion(ctx, "check", l, dir)
+}
+
+// askVersion asks l's source whether its version stands (a conditional
+// bytes=0-0, the body closed unread), keeps the answer and returns its
+// class; kind labels the request.
+func (s *LinkSeeder) askVersion(ctx context.Context, kind string, l *link, dir string) string {
+	resp, class := s.src.fetch(ctx, kind, l.Src, 0, 0)
 	if class == "" {
 		_ = resp.Body.Close()
 	}
