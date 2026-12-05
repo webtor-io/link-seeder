@@ -71,9 +71,12 @@ the dir and every chunk download.
   a strong `ETag`). `gone`, `changed` or `denied` (from the check, a chunk
   download or an exact read) removes the ID's chunks on the node; any other
   refusal (`unreachable`, `busy`, `off`, …) is answered and nothing is read
-  from disk, nothing removed; remembered (its class and time) only for the
-  status stream, until the first sweep after it is 60 s old (sweeps run
-  every 10 min).
+  from disk, nothing removed. Every refusal of the source, `gone`, `changed`
+  and `denied` too, is remembered (its class and time) for the status stream
+  only, until the first sweep after it is 60 s old (sweeps run every 10
+  min); not one from this pod's disk, nor one whose reader left before the
+  source answered (a request's 30 s running out is kept: the source is
+  slow).
 - fp is checked when chunk 0 is fetched: chunk 0 is not let out until its
   edges (64 KiB each end; the tail beyond the chunk by a request of its own,
   a file of one chunk whole) hash to the descriptor's `fp`, else `404
@@ -101,11 +104,11 @@ the dir and every chunk download.
 - Requests to sources: at most 64 open on a pod, at most 16 of them to one
   site (eTLD+1 of the hop, compared as `LINK_DENY_HOSTS` compares hosts).
   Chunk downloads, exact reads, the 60 s check, the status stream's check
-  and the edge check's head all take a slot before the request and hold it until the body is closed;
-  a redirect onto another site trades it for one of that site. fp's tail
-  takes none: it runs under the slot of its chunk 0, or of the check's
-  head, which waits for it. No slot free: `424
-  busy` before the first byte, a cut mid-stream. Nothing waits for a slot.
+  and the edge check's head all take a slot before the request and hold it
+  until the body is closed; a redirect onto another site trades it for one
+  of that site. fp's tail takes none: it runs under the slot of its chunk 0,
+  or of the check's head, which waits for it. No slot free: `424 busy`
+  before the first byte, a cut mid-stream. Nothing waits for a slot.
 - A chunk download or an exact read lasts at most 30 s from its start:
   until the source's answer passed its checks that is `424 unreachable`,
   after it a cut, and the temp file is removed.
@@ -141,10 +144,13 @@ and `3` only in the one frame sent when the pod stops.
 
 - `total` is the descriptor's size, `completed` the bytes of the ID's whole,
   fresh chunks of its version on the node (by `hit`'s rules, 0 with the cache
-  off). `source.state` is `""` (no answer yet), `ok` or the class
-  `X-Link-Error` names; `rate` is bytes/s read from the source on this pod,
-  the mean of the last 5 whole seconds; `checked_at` is the unix second of
-  the source's last answer (0 for none).
+  off). `source.host` is the hostname of the descriptor's URL, `""` until
+  the store has given a descriptor. While the store refuses, `total` and
+  `host` keep the last descriptor's and `completed` is 0. `source.state` is
+  `""` (no answer yet), `ok` or the class `X-Link-Error` names; `rate` is
+  bytes/s read from the source on this pod, the mean of the last 5 whole
+  seconds; `checked_at` is the unix second of the source's last answer (0
+  for none).
 - A frame is computed once a second per ID, shared by all its streams, and
   sent at the start, then only when a field changed. `event: ping` every
   10 s. A stream ends when the client leaves, after 30 minutes, or at
@@ -222,10 +228,11 @@ answered `500`.
 All `link_seeder_*` series with known labels start at 0:
 `requests_total{outcome}` (the class of a refusal as `X-Link-Error` names it,
 else `ok`, `not_found`, `overloaded`, `method`, `error` for a failure of the
-pod's disk), `upstream_requests_total{kind,outcome}` (`chunk`, `exact`,
-`check`, `head`, `tail`, `watch`), `bytes_total{dir,from,viewer}` (`viewer` is `self` when the
-session is the one that fetched the chunk, `unknown` when the pod's memory
-no longer holds who did), `upstream_ttfb_seconds`, `inflight`,
+pod's disk; a `?stats` stream and `?warmup` count in none),
+`upstream_requests_total{kind,outcome}` (`chunk`, `exact`, `check`, `head`,
+`tail`, `watch`), `bytes_total{dir,from,viewer}` (`viewer` is `self` when
+the session is the one that fetched the chunk, `unknown` when the pod's
+memory no longer holds who did), `upstream_ttfb_seconds`, `inflight`,
 `cache_chunks_total{op}`, `fp_mismatch_total`, `cache_bytes{shard,kind}`
 (counted every 10 minutes) and `hot_bytes_total{resource_id}` (IDs past 1 GiB
 sent in a UTC day, at most 5).
