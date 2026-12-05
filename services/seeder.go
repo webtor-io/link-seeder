@@ -66,6 +66,7 @@ type LinkSeeder struct {
 	inflight  map[string]int         // answers in progress by ID
 	fetches   map[string]*chunkFetch // chunk downloads by ID.number
 	confirmed map[string]time.Time   // by ID: when the source last confirmed the version
+	refused   map[string]refusal     // by ID: the source's last answer, when it refused
 	fpOK      map[string]bool        // by ID (a version): its edges matched its fp on this pod
 	fpChecks  map[string]*fpCheck    // by ID: the check of its edges in progress
 	writers   map[string]writer      // by ID.number: the session that fetched the chunk
@@ -90,6 +91,7 @@ func NewLinkSeeder(c *cli.Context, tom *TouchMap, lsm *LinkStoreMap, src *source
 		inflight:     map[string]int{},
 		fetches:      map[string]*chunkFetch{},
 		confirmed:    map[string]time.Time{},
+		refused:      map[string]refusal{},
 		fpOK:         map[string]bool{},
 		fpChecks:     map[string]*fpCheck{},
 		writers:      map[string]writer{},

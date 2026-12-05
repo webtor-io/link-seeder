@@ -183,7 +183,7 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 			}
 		}
 	}
-	f.s.answered(l.ID, f.dir, class)
+	f.s.answered(ctx, l.ID, f.dir, class)
 	if class == "" {
 		f.mu.Lock()
 		f.ready = true

@@ -70,10 +70,11 @@ func (lr *linkReader) prime(start, end int64, exact bool) string {
 			cancel()
 			lr.s.budgets.refund(session, n)       // no byte came
 			dir, _ := GetDir(lr.s.tom.p, lr.l.ID) // a "no" drops the ID's chunks
-			lr.s.answered(lr.l.ID, dir, class)
+			// lr.ctx: ctx is cancelled already, and would hide the refusal.
+			lr.s.answered(lr.ctx, lr.l.ID, dir, class)
 			return class
 		}
-		lr.s.answered(lr.l.ID, "", "")
+		lr.s.answered(lr.ctx, lr.l.ID, "", "")
 		lr.exact, lr.exactAt, lr.exactEnd, lr.exactEnds = resp.Body, start, end, cancel
 		return ""
 	}

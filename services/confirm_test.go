@@ -2,6 +2,7 @@ package services
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"maps"
 	"net/http"
@@ -516,18 +517,89 @@ func TestEdgesCheckedOnce(t *testing.T) {
 	}
 }
 
+func TestAnsweredKeepsRefusal(t *testing.T) {
+	quietLog(t)
+	s, _, _ := newTestSeeder(t, nil, nil)
+	clk := testClock(s)
+	ctx := context.Background()
+	want := func(state string, at time.Time) {
+		t.Helper()
+		if st, a := s.lastAnswer(lsID); st != state || !a.Equal(at) {
+			t.Fatalf("lastAnswer %q %v, want %q %v", st, a, state, at)
+		}
+	}
+	want("", time.Time{})
+	t0 := s.now()
+	s.answered(ctx, lsID, "", "")
+	want("ok", t0)
+	clk.Add(int64(time.Second))
+	s.answered(ctx, lsID, "", classUnreachable)
+	want(classUnreachable, t0.Add(time.Second))
+	if !s.confirmed[lsID].Equal(t0) {
+		t.Fatal("a passing refusal undid the confirmation: reads from disk would stop")
+	}
+	clk.Add(int64(time.Second))
+	s.answered(ctx, lsID, "", "")
+	s.answered(ctx, lsID, "", classLocal) // this pod's disk, not the source
+	left, cancel := context.WithCancel(ctx)
+	cancel()
+	s.answered(left, lsID, "", classUnreachable) // the reader left before the source answered
+	want("ok", t0.Add(2*time.Second))
+	late, cancel2 := context.WithDeadline(ctx, time.Now())
+	defer cancel2()
+	<-late.Done()
+	s.answered(late, lsID, "", classUnreachable) // chunkTimeout ran out: the source is slow
+	want(classUnreachable, t0.Add(2*time.Second))
+	s.answered(ctx, lsID, "", classGone)
+	want(classGone, t0.Add(2*time.Second))
+	if _, ok := s.confirmed[lsID]; ok {
+		t.Fatal("gone kept the confirmation")
+	}
+}
+
+// A refusal a read meets is remembered, by the exact read (whose own ctx
+// is cancelled before it answers) and by a chunk download.
+func TestReadRefusalRemembered(t *testing.T) {
+	quietLog(t)
+	id, desc := mkMP4(t, fill(1000))
+	for _, c := range []struct {
+		name, rng string
+		code      int
+		class     string
+	}{
+		{"exact read", "bytes=0-0", http.StatusServiceUnavailable, classUnreachable},
+		{"chunk read", "", http.StatusNotFound, classGone},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, _, _ := newTestSeeder(t, map[string]http.Handler{"files.example.org:80": statusSource(c.code)}, map[string][]byte{id: desc})
+			serve(s, linkReq(http.MethodGet, id, "b.mp4", c.rng))
+			if st, _ := s.lastAnswer(id); st != c.class {
+				t.Fatalf("lastAnswer %q, want %q", st, c.class)
+			}
+		})
+	}
+}
+
 func TestSweepConfirmations(t *testing.T) {
 	s, _, _ := newTestSeeder(t, nil, nil)
 	now := time.Now()
 	s.confirmed["old"] = now.Add(-confirmEvery - time.Second)
 	s.confirmed["young"] = now.Add(-10 * time.Second)
 	s.fpOK["old"], s.fpOK["young"] = true, true
+	s.refused["old"] = refusal{classBusy, now.Add(-confirmEvery - time.Second)}
+	s.refused["young"] = refusal{classBusy, now.Add(-10 * time.Second)}
 	s.sweep(now)
 	if _, ok := s.confirmed["old"]; ok {
 		t.Error("a confirmation older than confirmEvery was kept")
 	}
 	if _, ok := s.confirmed["young"]; !ok {
 		t.Error("a confirmation of 10 s was swept")
+	}
+	if _, ok := s.refused["old"]; ok {
+		t.Error("a refusal older than confirmEvery was kept")
+	}
+	if _, ok := s.refused["young"]; !ok {
+		t.Error("a refusal of 10 s was swept")
 	}
 	if !maps.Equal(s.fpOK, map[string]bool{"young": true}) {
 		t.Errorf("matched fps %v, want young's alone", s.fpOK)
