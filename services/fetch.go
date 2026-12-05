@@ -96,9 +96,19 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 		if err == nil && n < f.size {
 			err = io.ErrUnexpectedEOF
 		}
-		if err != nil && !errors.Is(err, context.Canceled) {
-			log.WithFields(log.Fields{"id": l.ID, "chunk": f.n}).WithError(cause(err)).Warn("link chunk cut")
+	}
+	if err != nil {
+		// A download cut partway takes no new readers, though a slow earlier
+		// one may hold it for long: the next reader starts the chunk afresh.
+		// A refusal is not held: its readers return as soon as it is done.
+		f.s.mu.Lock()
+		if f.s.fetches[f.key] == f {
+			delete(f.s.fetches, f.key)
 		}
+		f.s.mu.Unlock()
+	}
+	if err != nil && !errors.Is(err, context.Canceled) {
+		log.WithFields(log.Fields{"id": l.ID, "chunk": f.n}).WithError(cause(err)).Warn("link chunk cut")
 	}
 	// No cache yet: the file goes, its readers keep reading through the fd.
 	_ = os.Remove(f.file.Name())

@@ -12,10 +12,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
@@ -267,6 +269,53 @@ func TestMidStreamCut(t *testing.T) {
 				t.Fatalf("%d lines of a cut chunk, want 1", cuts)
 			}
 		})
+	}
+}
+
+// A chunk download cut partway takes no new readers while an earlier one
+// still holds it: THP's resume bytes=N- starts a fresh download instead of
+// getting 206 with no bytes.
+func TestFailedChunkNotJoined(t *testing.T) {
+	quietLog(t)
+	hook := logtest.NewGlobal()
+	defer hook.Reset()
+	data := fill(100000)
+	id, desc := mkMP4(t, data)
+	full := &mediaSource{content: data}
+	var calls atomic.Int64
+	src := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) > 1 {
+			full.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("ETag", srcETag)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(data)-1, len(data)))
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(data[:1000])
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	})
+	s, _, _ := newTestSeeder(t, map[string]http.Handler{"files.example.org:80": src}, map[string][]byte{id: desc})
+	slow := &stuckWriter{h: http.Header{}, writing: make(chan struct{}), unblock: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.ServeHTTP(slow, linkReq(http.MethodGet, id, "b.mp4", "bytes=0-"))
+	}()
+	defer func() { close(slow.unblock); <-done }()
+	<-slow.writing // the slow reader holds chunk 0
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if slices.ContainsFunc(hook.AllEntries(), func(e *logrus.Entry) bool { return e.Message == "link chunk cut" }) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("chunk 0 was not cut")
+		}
+	}
+	rec := serve(s, linkReq(http.MethodGet, id, "b.mp4", "bytes=1000-"))
+	if rec.Code != 206 || !bytes.Equal(rec.Body.Bytes(), data[1000:]) || calls.Load() != 2 {
+		t.Fatalf("%d, %d bytes, source calls %d; want 206, %d bytes, 2", rec.Code, rec.Body.Len(), calls.Load(), len(data)-1000)
 	}
 }
 
