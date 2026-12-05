@@ -1,26 +1,63 @@
-// Copied from torrent-web-seeder 8715643 server/services/log_redact.go.
+// credentialParam, jwtLike and redactURL copied from torrent-http-proxy
+// 5227056 services/log_redact.go (unchanged up to feat/links-e2 2f992a1);
+// encodedParam is this repo's own. redactHook copied from torrent-web-seeder
+// 8715643 server/services/log_redact.go.
 
 package services
 
 import (
+	"net/url"
 	"regexp"
+	"strings"
 
 	log "github.com/sirupsen/logrus"
 )
 
-// thp passes a client's query on to the seeder whole: the API key and the
-// token ride in it, and in the Referer of a page that carries them. The
-// access log kept both fields as they came (Loki, 2026-10-05/06: 998k lines
-// a day with a key). No other line the seeder writes had either that day.
+// Credentials ride in every URL thp serves: a viewer's token (a JWT whose
+// claims carry the session, its IP and User-Agent) and the API client's key,
+// in the query -- and percent-encoded, once or twice, where a URL is passed
+// on inside another (`token%3D...`). thp passes the query on to its
+// backends whole.
 
-// credentialParam is a credential query parameter and its value. thp reads
-// them under these names only (r.URL.Query().Get), case and all.
-var credentialParam = regexp.MustCompile(`([?&](?:api-key|token)=)[^&]+`)
+// credentialParam is a credential parameter and its value: the name at the
+// start of a query parameter, raw or encoded (`?`, `&`, `%3F`, `%26`, and
+// their double encodings), then `=` in any of those encodings. The value is
+// what a token or a key is made of (base64url, dots, a UUID); it ends where
+// the next parameter begins, encoded or not.
+var credentialParam = regexp.MustCompile(`(?i)((?:^|[?&;]|%3F|%26|%253F|%2526)(?:token|api-key|api_key|apikey)(?:=|%3D|%253D))(?:[A-Za-z0-9._~-]|%2[Ee])+`)
 
-// redactURL is s with the values of its credential parameters replaced by
-// "<redacted>"; its path and other parameters as they are.
+// encodedParam is a parameter whose name carries a percent escape
+// (`%74oken=`): thp's URL.Query decodes the name, so it is a credential when
+// its name decodes, once or twice, to one. An escape in the name is that of
+// a letter, a digit, `-` or `_`, once or twice encoded: never a separator.
+var encodedParam = regexp.MustCompile(`(?i)((?:^|[?&;]|%3F|%26|%253F|%2526)((?:[A-Za-z0-9_-]|` + nameEsc + `)*` + nameEsc + `(?:[A-Za-z0-9_-]|` + nameEsc + `)*)(?:=|%3D|%253D))(?:[A-Za-z0-9._~-]|%2[Ee])+`)
+
+const nameEsc = `%(?:25)?(?:[46][1-9A-F]|[57][0-9A]|3[0-9]|2D|5F)`
+
+// jwtLike is a JWT wherever it stands -- a path segment too (a signed link).
+var jwtLike = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*`)
+
+const redacted = "<redacted>"
+
+// redactURL is s as the logs may keep it: the values of its credential
+// parameters, and any JWT, replaced by "<redacted>"; everything else as is.
 func redactURL(s string) string {
-	return credentialParam.ReplaceAllString(s, "${1}<redacted>")
+	s = credentialParam.ReplaceAllString(s, "${1}"+redacted)
+	s = encodedParam.ReplaceAllStringFunc(s, func(m string) string {
+		g := encodedParam.FindStringSubmatch(m)
+		name := g[2]
+		for range 2 {
+			if d, err := url.PathUnescape(name); err == nil {
+				name = d
+			}
+		}
+		switch strings.ToLower(name) {
+		case "token", "api-key", "api_key", "apikey":
+			return g[1] + redacted
+		}
+		return m
+	})
+	return jwtLike.ReplaceAllString(s, redacted)
 }
 
 // redactHook runs every string field of a line through redactURL before the

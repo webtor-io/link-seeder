@@ -1,4 +1,7 @@
-// Copied from torrent-web-seeder 8715643 server/services/log_redact_test.go:19-69.
+// TestRedactURL: the first cases copied from torrent-web-seeder 8715643
+// server/services/log_redact_test.go:19-30, the cases of thp's redactor from
+// torrent-http-proxy 5227056 services/log_redact_test.go:21-54 (file names
+// neutral); TestAccessLogKeepsNoCredentials from the seeder's :35-69.
 
 package services
 
@@ -27,7 +30,52 @@ func TestRedactURL(t *testing.T) {
 			t.Errorf("redactURL(%q) = %q, want %q", in, got, want)
 		}
 	}
+	for _, c := range []struct{ name, in, want string }{
+		{"the query",
+			"/0a1b/a.mkv?api-key=" + redactKey + "&download=true&token=" + redactJWT,
+			"/0a1b/a.mkv?api-key=<redacted>&download=true&token=<redacted>"},
+		{"a URL passed on, encoded once",
+			"/0a1b%2Fa.mkv%3Fapi-key%3D" + redactKey + "%26download%3Dtrue%26token%3D" + redactJWT,
+			"/0a1b%2Fa.mkv%3Fapi-key%3D<redacted>%26download%3Dtrue%26token%3D<redacted>"},
+		{"encoded twice",
+			"u=http%253A%252F%252Fx%252Fa.mkv%253Ftoken%253D" + redactJWT + "%2526x%253D1",
+			"u=http%253A%252F%252Fx%252Fa.mkv%253Ftoken%253D<redacted>%2526x%253D1"},
+		{"a JWT in a path segment",
+			"/stremio/resolve/" + redactJWT,
+			"/stremio/resolve/<redacted>"},
+		{"any case",
+			"/a.mkv?Token=" + redactJWT + "&API-KEY=" + redactKey + "&TOKEN=tok-secret-8",
+			"/a.mkv?Token=<redacted>&API-KEY=<redacted>&TOKEN=<redacted>"},
+		{"the other names of a key",
+			"/a.mkv?api_key=" + redactKey + "&apikey=" + redactKey,
+			"/a.mkv?api_key=<redacted>&apikey=<redacted>"},
+		// URL.Query decodes the name: %74oken is token to thp.
+		{"a name percent-encoded",
+			"/a.mkv?%74oken=tok-secret-9&%61pi-KEY=" + redactKey + "&x=1",
+			"/a.mkv?%74oken=<redacted>&%61pi-KEY=<redacted>&x=1"},
+		{"a name percent-encoded inside an encoded URL",
+			"/0a1b%2Fa.mkv%3Fx%3D1%26%2574oken%3Dtok-secret-10",
+			"/0a1b%2Fa.mkv%3Fx%3D1%26%2574oken%3D<redacted>"},
+		{"names that only look like one",
+			"/tokenizer=abc/a.mkv?mytoken=abc&tokens=x&api-keys=y&%74okens=z",
+			"/tokenizer=abc/a.mkv?mytoken=abc&tokens=x&api-keys=y&%74okens=z"},
+		{"nothing to hide",
+			"/0a1b/dir/a.mkv~hls/index.m3u8?download=true",
+			"/0a1b/dir/a.mkv~hls/index.m3u8?download=true"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := redactURL(c.in); got != c.want {
+				t.Errorf("redactURL(%q)\n got %q\nwant %q", c.in, got, c.want)
+			}
+		})
+	}
 }
+
+// A token and a key as they look: a JWT, and a key with dashes (thp's).
+const (
+	redactJWT = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoicGFpZCIsInNlc3Npb25JRCI6InMtMSJ9.c2lnbmF0dXJlLXdyb25nLXdyb25n"
+	redactKey = "8acbcf1e-732c-4574-a3bf-27e6f85e2eb1"
+)
 
 // The access log's line of a request carries its URI, query included, and
 // its Referer: 998k seeder lines with an API key on 2026-10-05/06 (Loki), 39k
