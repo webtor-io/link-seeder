@@ -80,7 +80,8 @@ the dir and every chunk download.
   removed after the answer.
 - Every 10 minutes `.tmp-*` files older than 10 minutes under
   `<shard>/a71016d62482*/link/` (left by a pod killed mid-download) are
-  removed.
+  removed, and so is every chunk there older than 24 h, read or not: a
+  source's bytes stay on the node at most a day.
 
 ## Limits at the edge
 

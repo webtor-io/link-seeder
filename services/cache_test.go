@@ -457,6 +457,20 @@ func TestSweepTmp(t *testing.T) {
 			}
 		}
 	})
+	// "At most a day" (ToS, link.note): a chunk nobody read again goes on
+	// the sweep after chunkMaxAge, not when the shard fills (W2-24).
+	t.Run("chunks a day old", func(t *testing.T) {
+		s, dataDir, _ := newTestSeeder(t, nil, nil)
+		old := mk(t, filepath.Join(dataDir, "data1", lsID, "link", "0123abcd.1"), 25*time.Hour)
+		young := mk(t, filepath.Join(dataDir, "data1", lsID, "link", "0123abcd.2"), 23*time.Hour)
+		ofTorrent := mk(t, filepath.Join(dataDir, "data2", torrent, "link", "0123abcd.1"), 25*time.Hour)
+		s.sweep(now)
+		for p, want := range map[string]bool{old: false, young: true, ofTorrent: true} {
+			if exists(p) != want {
+				t.Errorf("%s: exists %v, want %v", p, !want, want)
+			}
+		}
+	})
 	t.Run("one dir", func(t *testing.T) {
 		dataDir := t.TempDir()
 		c := testContext(t, dataDir)

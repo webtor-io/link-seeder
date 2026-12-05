@@ -15,7 +15,7 @@ const sweepEvery = 10 * time.Minute
 
 // Serve sweeps the shards every sweepEvery until Close.
 func (s *LinkSeeder) Serve() error {
-	s.scanCache()
+	s.scanCache(s.now())
 	t := time.NewTicker(sweepEvery)
 	defer t.Stop()
 	for {
@@ -33,18 +33,27 @@ func (s *LinkSeeder) Close() {
 	close(s.stop)
 }
 
-// scanCache sets link_seeder_cache_bytes: the size of the files in
-// <shard>/<link ID>/link of each shard, temp files of downloads included.
-// The dirs of torrents and uploads are not counted.
-func (s *LinkSeeder) scanCache() {
+// scanCache removes the chunks older than chunkMaxAge at now, read or not:
+// the cache keeps a source's bytes at most a day (W2-24). It then sets
+// link_seeder_cache_bytes: the size of the files in <shard>/<link ID>/link
+// of each shard, temp files of downloads included. The dirs of torrents and
+// uploads are neither swept nor counted.
+func (s *LinkSeeder) scanCache(now time.Time) {
 	shards, _ := filepath.Glob(s.tom.p)
 	for _, shard := range shards {
 		var total int64
 		files, _ := filepath.Glob(filepath.Join(shard, links.Prefix+"*", "link", "*"))
 		for _, p := range files {
-			if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() {
-				total += fi.Size()
+			fi, err := os.Lstat(p)
+			if err != nil || !fi.Mode().IsRegular() {
+				continue
 			}
+			// A temp file that old is no download's either (chunkTimeout).
+			if now.Sub(fi.ModTime()) > chunkMaxAge && os.Remove(p) == nil {
+				mt.chunks.WithLabelValues("drop").Inc()
+				continue
+			}
+			total += fi.Size()
 		}
 		mt.cacheBytes.WithLabelValues(filepath.Base(shard), "chunk").Set(float64(total))
 	}
@@ -65,7 +74,7 @@ func (s *LinkSeeder) sweep(now time.Time) {
 		}
 	}
 	s.budgets.sweep(now)
-	s.scanCache()
+	s.scanCache(now)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for k, w := range s.writers {
