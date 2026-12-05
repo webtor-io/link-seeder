@@ -103,11 +103,7 @@ func (s *LinkSeeder) hit(l *link, dir string, n int64) *os.File {
 		miss.Inc()
 		return nil
 	}
-	maxAge := chunkMaxAge
-	if l.MaxAge > 0 {
-		maxAge = min(maxAge, l.MaxAge)
-	}
-	if fi, err := f.Stat(); err != nil || fi.Size() != chunkLen(l.Src.Size, n) || s.now().Sub(fi.ModTime()) > maxAge {
+	if fi, err := f.Stat(); err != nil || !s.fresh(l, n, fi) {
 		_ = f.Close()
 		_ = os.Remove(p)
 		mt.chunks.WithLabelValues("drop").Inc()
@@ -116,4 +112,14 @@ func (s *LinkSeeder) hit(l *link, dir string, n int64) *os.File {
 	}
 	mt.chunks.WithLabelValues("hit").Inc()
 	return f
+}
+
+// fresh reports whether fi, chunk n of l on disk, may be read: its length is
+// the chunk's, and it is no older than chunkMaxAge or the descriptor's max-age.
+func (s *LinkSeeder) fresh(l *link, n int64, fi os.FileInfo) bool {
+	maxAge := chunkMaxAge
+	if l.MaxAge > 0 {
+		maxAge = min(maxAge, l.MaxAge)
+	}
+	return fi.Size() == chunkLen(l.Src.Size, n) && s.now().Sub(fi.ModTime()) <= maxAge
 }

@@ -33,35 +33,69 @@ func (s *LinkSeeder) confirm(ctx context.Context, l *link, dir string) string {
 	}
 	// ponytail: reads of an ID that go stale together each ask the source;
 	// a per-ID singleflight if 2.19 shows more than one check a minute.
-	resp, class := s.src.fetch(ctx, "check", l.Src, 0, 0)
+	return s.askVersion(ctx, "check", l, dir)
+}
+
+// askVersion asks l's source whether its version stands (a conditional
+// bytes=0-0, the body closed unread), keeps the answer and returns its
+// class; kind labels the request.
+func (s *LinkSeeder) askVersion(ctx context.Context, kind string, l *link, dir string) string {
+	resp, class := s.src.fetch(ctx, kind, l.Src, 0, 0)
 	if class == "" {
 		_ = resp.Body.Close()
 	}
-	s.answered(l.ID, dir, class)
+	s.answered(ctx, l.ID, dir, class)
 	return class
+}
+
+// refusal is a source's refusal of an ID and when it came.
+type refusal struct {
+	class string
+	at    time.Time
 }
 
 // answered keeps what an answer of the source about the version of id says:
 // "" confirms it now (the source's liveness, not the content: fpMatched
-// is for that); gone, changed and denied hold for the version, so its
-// confirmation and its matched fp are forgotten and its chunks in dir ("":
-// unknown) dropped; any other class may pass, and is neither kept nor acted
-// on.
-func (s *LinkSeeder) answered(id, dir, class string) {
+// is for that) and forgets its refusal; gone, changed and denied hold for
+// the version, so its confirmation and its matched fp are forgotten and its
+// chunks in dir ("": unknown) dropped; any other class may pass, and leaves
+// the confirmation, so reads from disk go on. A refusal is kept with its
+// time for the status panel, unless it is local (this pod's disk, not the
+// source) or ctx was cancelled (the reader left before the source answered);
+// a deadline that ran out is the source being slow, and is kept.
+func (s *LinkSeeder) answered(ctx context.Context, id, dir, class string) {
+	drop := false
+	s.mu.Lock()
 	switch class {
 	case "":
-		s.mu.Lock()
 		s.confirmed[id] = s.now()
-		s.mu.Unlock()
+		delete(s.refused, id)
 	case classGone, classChanged, classDenied:
-		s.mu.Lock()
 		delete(s.confirmed, id)
 		delete(s.fpOK, id)
-		s.mu.Unlock()
-		if dir != "" {
-			s.dropChunks(dir)
-		}
+		drop = dir != ""
 	}
+	if class != "" && class != classLocal && !errors.Is(ctx.Err(), context.Canceled) {
+		s.refused[id] = refusal{class, s.now()}
+	}
+	s.mu.Unlock()
+	if drop {
+		s.dropChunks(dir)
+	}
+}
+
+// lastAnswer is the source's last answer about id on this pod: "ok" with
+// its time, a class with its time, or "" and the zero time.
+func (s *LinkSeeder) lastAnswer(id string) (state string, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r, ok := s.refused[id]; ok {
+		return r.class, r.at // newer than any confirmation: "" deletes it
+	}
+	if at, ok := s.confirmed[id]; ok {
+		return "ok", at
+	}
+	return "", time.Time{}
 }
 
 // dropChunks removes the chunks in <dir>/link. The temp files are left to

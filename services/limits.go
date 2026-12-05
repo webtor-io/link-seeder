@@ -61,6 +61,13 @@ func (s *slots) try(site string) (release func(), ok bool) {
 	}), true
 }
 
+// free reports whether try would take a slot of site now; it takes none.
+func (s *slots) free(site string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.used < s.total && s.bySite[site] < s.perHost
+}
+
 // budget is a session's bytes asked of sources (rx) and sent to it (tx),
 // and the credit the decay gave it (decayed).
 type budget struct {

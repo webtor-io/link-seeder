@@ -51,6 +51,7 @@ var (
 // on through the fd, which the last of them and the download closes.
 type chunkFetch struct {
 	s        *LinkSeeder
+	id       string
 	key      string
 	n        int64
 	size     int64 // bytes of the chunk
@@ -129,7 +130,7 @@ func (s *LinkSeeder) join(l *link, r *http.Request, dir string, lock *os.File, n
 	// Not r's context: the readers who join later read on when r leaves.
 	ctx, cancel := context.WithTimeout(context.Background(), s.chunkTimeout)
 	f := &chunkFetch{
-		s: s, key: key, n: n, size: size, session: session, keep: keep,
+		s: s, id: l.ID, key: key, n: n, size: size, session: session, keep: keep,
 		file: file, lock: own, dir: dir, cancel: cancel, finished: make(chan struct{}), readers: 1,
 	}
 	f.cond = sync.NewCond(&f.mu)
@@ -183,7 +184,7 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 			}
 		}
 	}
-	f.s.answered(l.ID, f.dir, class)
+	f.s.answered(ctx, l.ID, f.dir, class)
 	if class == "" {
 		f.mu.Lock()
 		f.ready = true
@@ -250,7 +251,7 @@ func (f *chunkFetch) Write(p []byte) (int, error) {
 	if err != nil {
 		err = fmt.Errorf("%w: %w", errLocalWrite, err)
 	}
-	mt.bytes.WithLabelValues("rx", "source", "self").Add(float64(n))
+	f.s.rx(f.id, n)
 	f.mu.Lock()
 	f.written += int64(n)
 	f.cond.Broadcast()

@@ -206,7 +206,8 @@ func (c *sourceClient) checkHop(u *url.URL) string {
 // a hop onto another site trades it for one of that site, and none free is
 // busy. fp's tail takes none: it runs under the slot of its chunk 0, or of
 // the edge check's head, which waits for it. kind is what the request is for
-// (chunk, exact, check, head or tail): it is counted with its outcome.
+// (chunk, exact, check, head, tail, or watch: a stats stream's check): it is
+// counted with its outcome.
 func (c *sourceClient) fetch(ctx context.Context, kind string, src source, start, end int64) (resp *http.Response, class string) {
 	gone := false // the reader left: unreachable to the caller, yet no failure of the source
 	defer func() {

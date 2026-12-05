@@ -48,7 +48,7 @@ func run(c *cli.Context) error {
 	// Setting Web
 	web := s.NewWeb(c, linkSeeder)
 	services = append(services, web)
-	defer web.Close()
+	defer func() { linkSeeder.CloseStats(); web.Close() }()
 
 	// Setting Probe
 	probe := cs.NewProbe(c)

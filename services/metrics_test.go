@@ -54,7 +54,7 @@ func startSeries() []string {
 		"busy", "gone", "denied", "changed", "no_range", "unreachable"} {
 		s = append(s, "link_seeder_requests_total{outcome="+o+"}")
 	}
-	for _, k := range []string{"chunk", "exact", "check", "tail"} {
+	for _, k := range []string{"chunk", "exact", "check", "tail", "watch"} {
 		for _, o := range []string{"ok", "gone", "denied", "changed", "no_range", "refused", "off", "unreachable", "busy"} {
 			s = append(s, "link_seeder_upstream_requests_total{kind="+k+",outcome="+o+"}")
 		}

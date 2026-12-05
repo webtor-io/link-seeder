@@ -70,10 +70,11 @@ func (lr *linkReader) prime(start, end int64, exact bool) string {
 			cancel()
 			lr.s.budgets.refund(session, n)       // no byte came
 			dir, _ := GetDir(lr.s.tom.p, lr.l.ID) // a "no" drops the ID's chunks
-			lr.s.answered(lr.l.ID, dir, class)
+			// lr.ctx: ctx is cancelled already, and would hide the refusal.
+			lr.s.answered(lr.ctx, lr.l.ID, dir, class)
 			return class
 		}
-		lr.s.answered(lr.l.ID, "", "")
+		lr.s.answered(lr.ctx, lr.l.ID, "", "")
 		lr.exact, lr.exactAt, lr.exactEnd, lr.exactEnds = resp.Body, start, end, cancel
 		return ""
 	}
@@ -154,10 +155,7 @@ func (lr *linkReader) joinChunk(k int64) (class string, err error) {
 	// at its next chunk (W2-21): the map asks the store at most every
 	// linkStoreTTL.
 	if _, err := lr.s.lsm.Get(lr.l.ID); err != nil {
-		if _, class := verdictOf(err); class != "" {
-			return class, nil
-		}
-		return classRefused, nil // no record: 404 like it
+		return storeClass(err), nil
 	}
 	if err := lr.prepare(); err != nil {
 		return "", err
@@ -187,7 +185,7 @@ func (lr *linkReader) Read(p []byte) (int, error) {
 	}
 	if lr.exact != nil && lr.pos == lr.exactAt && lr.pos <= lr.exactEnd {
 		n, err := lr.exact.Read(p[:min(int64(len(p)), lr.exactEnd-lr.pos+1)])
-		mt.bytes.WithLabelValues("rx", "source", "self").Add(float64(n))
+		lr.s.rx(lr.l.ID, n)
 		lr.sent(nil, n)
 		lr.pos += int64(n)
 		lr.exactAt = lr.pos

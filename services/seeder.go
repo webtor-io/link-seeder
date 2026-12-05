@@ -57,18 +57,27 @@ type LinkSeeder struct {
 	budget       int64 // bytes of chunks one ID keeps on disk; 0: no ceiling
 	busyPerID    int
 	chunkTimeout time.Duration
+	statsTick    time.Duration // how often a stats stream looks for a new frame
 	stop         chan struct{} // closed by Close: Serve's sweeps end
+	statsDone    chan struct{} // closed by CloseStats: the stats streams end
+	statsOnce    sync.Once
 	now          func() time.Time
 	budgets      budgets
 	hot          *hotBytes
+	checks       sync.WaitGroup // the stats streams' checks of sources in progress
 
 	mu        sync.Mutex
 	inflight  map[string]int         // answers in progress by ID
 	fetches   map[string]*chunkFetch // chunk downloads by ID.number
 	confirmed map[string]time.Time   // by ID: when the source last confirmed the version
+	refused   map[string]refusal     // by ID: the source's last answer, when it refused
 	fpOK      map[string]bool        // by ID (a version): its edges matched its fp on this pod
 	fpChecks  map[string]*fpCheck    // by ID: the check of its edges in progress
+	watching  map[string]bool        // by ID: a stats stream's check of its source in progress
 	writers   map[string]writer      // by ID.number: the session that fetched the chunk
+
+	statsMu sync.Mutex
+	stats   map[string]*linkStat // by ID, while a stats stream of it is open
 }
 
 func NewLinkSeeder(c *cli.Context, tom *TouchMap, lsm *LinkStoreMap, src *sourceClient, cache *cacheSwitch) (*LinkSeeder, error) {
@@ -85,14 +94,19 @@ func NewLinkSeeder(c *cli.Context, tom *TouchMap, lsm *LinkStoreMap, src *source
 		budget:       budget,
 		busyPerID:    busyPerID,
 		chunkTimeout: chunkTimeout,
+		statsTick:    time.Second,
 		stop:         make(chan struct{}),
+		statsDone:    make(chan struct{}),
 		now:          time.Now,
 		inflight:     map[string]int{},
 		fetches:      map[string]*chunkFetch{},
 		confirmed:    map[string]time.Time{},
+		refused:      map[string]refusal{},
 		fpOK:         map[string]bool{},
 		fpChecks:     map[string]*fpCheck{},
+		watching:     map[string]bool{},
 		writers:      map[string]writer{},
+		stats:        map[string]*linkStat{},
 		hot:          newHotBytes(mt.hotBytes),
 	}, nil
 }
@@ -112,7 +126,10 @@ func (s *LinkSeeder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	switch {
-	case q.Has("stats"), q.Has("done"):
+	case q.Has("stats"):
+		s.serveStats(w, r, id)
+		return
+	case q.Has("done"):
 		mt.requests.WithLabelValues("not_found").Inc()
 		http.NotFound(w, r)
 		return
