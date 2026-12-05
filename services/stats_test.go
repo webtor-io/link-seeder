@@ -897,3 +897,31 @@ func TestStatsPiecesPerStream(t *testing.T) {
 		}
 	}
 }
+
+// A stream that misses a computation of the ID's frame (another stream's
+// came twice between two of its own) still gets the chunks that changed since
+// its own last frame, not since the frame before the last computation.
+func TestStatsPiecesMissedComputation(t *testing.T) {
+	quietLog(t)
+	s, _, id, _ := seedOne(t, fill(piecesSize))
+	// a's next tick comes after the test's two computations below, and 0.5 s
+	// before nextPieces gives up on it.
+	s.statsTick = 1500 * time.Millisecond
+	clk := testClock(s)
+	_, a := openStats(t, s, id)
+	if _, ps := nextPieces(t, a); len(ps) != 3 {
+		t.Fatalf("a's first frame %v", ps)
+	}
+	s.checks.Wait()
+	e := s.openStat(id)
+	defer s.closeStat(id)
+	readChunk(t, s, id, 1)
+	clk.Add(int64(time.Second))
+	s.frameOf(e) // chunk 1 lands in the ID's frame
+	clk.Add(int64(time.Second))
+	s.frameOf(e) // nothing new in the chunks
+	f, ps := nextPieces(t, a)
+	if want := []piece{{1, true, 0}}; !slices.Equal(ps, want) {
+		t.Fatalf("a after a missed computation %v (completed %d), want %v", ps, f.Completed, want)
+	}
+}
