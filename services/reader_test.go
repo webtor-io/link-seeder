@@ -345,18 +345,24 @@ func (w *goneWriter) WriteHeader(int)           {}
 func (w *goneWriter) Write([]byte) (int, error) { return 0, errors.New("client gone") }
 
 // The last reader to leave a chunk cancels its download and its temp file
-// goes.
+// goes. The file is longer than the chunk: chunk 0 is ready once fp's head
+// is in, and its tail is a request of its own.
 func TestLastReaderCancels(t *testing.T) {
 	quietLog(t)
-	data := fill(1 << 20)
+	data := fill(chunkSize + 1000)
 	id, desc := mkMP4(t, data)
 	cancelled := make(chan struct{})
+	full := &mediaSource{content: data}
 	src := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != fmt.Sprintf("bytes=0-%d", chunkSize-1) {
+			full.ServeHTTP(w, r)
+			return
+		}
 		w.Header().Set("ETag", srcETag)
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(data)-1, len(data)))
-		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", chunkSize-1, len(data)))
+		w.Header().Set("Content-Length", strconv.Itoa(chunkSize))
 		w.WriteHeader(http.StatusPartialContent)
-		_, _ = w.Write(data[:1000])
+		_, _ = w.Write(data[:100000])
 		w.(http.Flusher).Flush()
 		<-r.Context().Done()
 		close(cancelled)

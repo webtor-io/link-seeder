@@ -39,24 +39,34 @@ func newLinkReader(ctx context.Context, s *LinkSeeder, l *link, r *http.Request)
 
 // prime asks the source for what the response starts with, before the
 // response's status is written: "" or the class of the refusal. An exact
-// range inside a chunk on disk is read from it; any other exact range is
-// fetched as asked and read by Read; any other start joins its chunk and
-// waits until the source's answer passed its checks.
+// range inside a chunk on disk is read from it once the source confirms the
+// version; any other exact range is fetched as asked and read by Read; any
+// other start joins its chunk and waits until the source's answer passed its
+// checks.
 func (lr *linkReader) prime(start, end int64, exact bool) string {
-	if k := start / chunkSize; exact && k == end/chunkSize && lr.fromDisk(k) {
-		return ""
+	if k := start / chunkSize; exact && k == end/chunkSize {
+		if onDisk, class := lr.fromDisk(k); onDisk {
+			return class
+		}
 	}
 	if exact {
 		resp, class := lr.s.src.fetch(lr.ctx, lr.l.Src, start, end)
 		if class != "" {
+			dir, _ := GetDir(lr.s.tom.p, lr.l.ID) // a "no" drops the ID's chunks
+			lr.s.answered(lr.l.ID, dir, class)
 			return class
 		}
+		lr.s.answered(lr.l.ID, "", "")
 		lr.exact, lr.exactAt, lr.exactEnd = resp.Body, start, end
 		return ""
 	}
-	if err := lr.joinChunk(start / chunkSize); err != nil {
+	class, err := lr.joinChunk(start / chunkSize)
+	if err != nil {
 		log.WithField("id", lr.l.ID).WithError(err).Error("failed to start a link chunk")
 		return classLocal
+	}
+	if class != "" {
+		return class
 	}
 	return lr.cur.wait()
 }
@@ -88,46 +98,57 @@ func (lr *linkReader) prepare() error {
 	return nil
 }
 
-// fromDisk takes chunk k from disk if it is there. The dir is locked as it
-// is and never made: a miss leaves nothing behind.
-func (lr *linkReader) fromDisk(k int64) bool {
+// fromDisk reports whether chunk k is on disk; then class is the source's
+// answer to confirm, and with "" the chunk is lr.cur. The dir is locked as
+// it is and never made: a miss leaves nothing behind.
+func (lr *linkReader) fromDisk(k int64) (onDisk bool, class string) {
 	dir, err := GetDir(lr.s.tom.p, lr.l.ID)
 	if err != nil {
-		return false
+		return false, ""
 	}
 	lock, err := lockLinkDir(dir)
 	if err != nil {
-		return false
+		return false, ""
 	}
 	f := lr.s.hit(lr.l, dir, k)
 	if f == nil {
 		_ = lock.Close()
-		return false
+		return false, ""
 	}
-	lr.dir, lr.lock, lr.cur = dir, lock, diskChunk(lr.s, f, k, chunkLen(lr.l.Src.Size, k))
-	return true
+	lr.dir, lr.lock = dir, lock
+	if class := lr.s.confirm(lr.ctx, lr.l, dir); class != "" {
+		_ = f.Close()
+		return true, class
+	}
+	lr.cur = diskChunk(lr.s, f, k, chunkLen(lr.l.Src.Size, k))
+	return true, ""
 }
 
-// joinChunk leaves the current chunk and takes chunk k: from disk, else
-// from its download.
-func (lr *linkReader) joinChunk(k int64) error {
+// joinChunk leaves the current chunk and takes chunk k: from disk once the
+// source confirms the version, else from its download. class is the
+// source's refusal to confirm it.
+func (lr *linkReader) joinChunk(k int64) (class string, err error) {
 	if lr.cur != nil {
 		lr.cur.leave()
 		lr.cur = nil
 	}
 	if err := lr.prepare(); err != nil {
-		return err
+		return "", err
 	}
 	if f := lr.s.hit(lr.l, lr.dir, k); f != nil {
+		if class := lr.s.confirm(lr.ctx, lr.l, lr.dir); class != "" {
+			_ = f.Close()
+			return class, nil
+		}
 		lr.cur = diskChunk(lr.s, f, k, chunkLen(lr.l.Src.Size, k))
-		return nil
+		return "", nil
 	}
 	f, err := lr.s.join(lr.l, lr.r, lr.dir, k)
 	if err != nil {
-		return err
+		return "", err
 	}
 	lr.cur = f
-	return nil
+	return "", nil
 }
 
 func (lr *linkReader) Read(p []byte) (int, error) {
@@ -142,8 +163,14 @@ func (lr *linkReader) Read(p []byte) (int, error) {
 	}
 	k := lr.pos / chunkSize
 	if lr.cur == nil || lr.cur.n != k {
-		if err := lr.joinChunk(k); err != nil {
+		// A chunk on disk further in the stream is confirmed too: from
+		// memory, unless the source's last word is confirmEvery old.
+		class, err := lr.joinChunk(k)
+		if err != nil {
 			return 0, err
+		}
+		if class != "" {
+			return 0, errChunkRefused
 		}
 	}
 	// An error mid-body ends the response short: THP resumes with

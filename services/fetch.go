@@ -42,6 +42,7 @@ type chunkFetch struct {
 	n        int64
 	size     int64 // bytes of the chunk
 	file     *os.File
+	dir      string // the link's dir
 	keep     string // the chunk's path the complete file is renamed to; "": not kept
 	cancel   context.CancelFunc
 	finished chan struct{} // closed once the download is over and the temp file renamed or removed
@@ -49,10 +50,10 @@ type chunkFetch struct {
 
 	mu      sync.Mutex
 	cond    *sync.Cond
-	ready   bool   // the source's answer passed its checks
+	ready   bool   // the source's answer passed its checks, chunk 0's fp too
 	class   string // the refusal before ready
 	written int64
-	err     error // the download stopped short after ready
+	err     error // the download stopped short; before ready, class is unreachable
 	done    bool
 }
 
@@ -74,7 +75,7 @@ func (s *LinkSeeder) join(l *link, r *http.Request, dir string, n int64) (*chunk
 	ctx, cancel := context.WithTimeout(context.Background(), chunkTimeout)
 	f := &chunkFetch{
 		s: s, key: key, n: n, size: chunkLen(l.Src.Size, n),
-		file: file, cancel: cancel, finished: make(chan struct{}), readers: 1,
+		file: file, dir: dir, cancel: cancel, finished: make(chan struct{}), readers: 1,
 	}
 	f.cond = sync.NewCond(&f.mu)
 	// ponytail: keep reads <dir>/link under the pod's lock, once per new
@@ -93,16 +94,28 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 	defer f.cancel()
 	start := f.n * chunkSize
 	resp, class := f.s.src.fetch(ctx, l.Src, start, start+f.size-1)
+	keep := f.keep
+	var got int64
 	var err error
+	if class == "" {
+		defer resp.Body.Close()
+		if noStore(resp.Header) {
+			keep = ""
+		}
+		if f.n == 0 {
+			// Ready once fp is checked: no byte of other content goes out.
+			if got, class, err = f.checkFP(ctx, l, resp.Body); err != nil {
+				class = classUnreachable
+			}
+		}
+	}
+	f.s.answered(l.ID, f.dir, class)
 	if class == "" {
 		f.mu.Lock()
 		f.ready = true
 		f.cond.Broadcast()
 		f.mu.Unlock()
-		var n int64
-		n, err = io.Copy(f, io.LimitReader(resp.Body, f.size))
-		_ = resp.Body.Close()
-		if err == nil && n < f.size {
+		if _, err = io.CopyN(f, resp.Body, f.size-got); errors.Is(err, io.EOF) {
 			err = io.ErrUnexpectedEOF
 		}
 	}
@@ -120,7 +133,7 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 		log.WithFields(log.Fields{"id": l.ID, "chunk": f.n}).WithError(cause(err)).Warn("link chunk cut")
 	}
 	// Its readers read on through the fd, renamed or removed.
-	if f.keep == "" || class != "" || err != nil || os.Rename(f.file.Name(), f.keep) != nil {
+	if keep == "" || class != "" || err != nil || os.Rename(f.file.Name(), keep) != nil {
 		_ = os.Remove(f.file.Name())
 	}
 	f.mu.Lock()

@@ -37,11 +37,20 @@ func (s *LinkSeeder) Close() {
 // sweepEvery. The shards are those of GetDir: DATA_DIR ending in * globs its
 // shard dirs, any other DATA_DIR is the one dir. Torrent and upload dirs are
 // not links' and are left alone.
+// The confirmations older than confirmEvery go too: they would be asked
+// again anyway.
 func (s *LinkSeeder) sweep(now time.Time) {
 	tmps, _ := filepath.Glob(filepath.Join(s.tom.p, links.Prefix+"*", "link", ".tmp-*"))
 	for _, p := range tmps {
 		if fi, err := os.Lstat(p); err == nil && now.Sub(fi.ModTime()) > sweepEvery {
 			_ = os.Remove(p)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, at := range s.confirmed {
+		if now.Sub(at) >= confirmEvery {
+			delete(s.confirmed, id)
 		}
 	}
 }

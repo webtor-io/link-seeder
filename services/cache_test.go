@@ -175,25 +175,33 @@ func TestSingleflight(t *testing.T) {
 	}
 }
 
-// The source sends chunk 0 in two halves with a gate between them.
+// The source sends chunk 0 in two halves with a gate between them. The file
+// is longer than the chunk, so fp's tail is a request of its own and chunk 0
+// is ready once its head is in.
 func TestFetchOutlivesFirstReader(t *testing.T) {
 	quietLog(t)
-	data := fill(chunkSize)
+	data := fill(chunkSize + 1000)
 	id, desc := mkMP4(t, data)
 	const half, mid = chunkSize / 2, 1 << 20
+	chunk0 := fmt.Sprintf("bytes=0-%d", chunkSize-1)
 	for _, both := range []bool{false, true} {
 		t.Run(fmt.Sprintf("both leave=%v", both), func(t *testing.T) {
 			gate, srcCancelled := make(chan struct{}), make(chan struct{})
+			full := &mediaSource{content: data}
 			src := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Range") != chunk0 {
+					full.ServeHTTP(w, r)
+					return
+				}
 				w.Header().Set("ETag", srcETag)
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", chunkSize-1, chunkSize))
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", chunkSize-1, len(data)))
 				w.Header().Set("Content-Length", strconv.Itoa(chunkSize))
 				w.WriteHeader(http.StatusPartialContent)
 				_, _ = w.Write(data[:half])
 				w.(http.Flusher).Flush()
 				select {
 				case <-gate:
-					_, _ = w.Write(data[half:])
+					_, _ = w.Write(data[half:chunkSize])
 				case <-r.Context().Done():
 					close(srcCancelled)
 				}
@@ -205,7 +213,7 @@ func TestFetchOutlivesFirstReader(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())
 				req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/"+id+"/b.mp4", nil)
 				req.Header.Set("X-Info-Hash", id)
-				req.Header.Set("Range", "bytes=0-")
+				req.Header.Set("Range", chunk0)
 				resp, err := http.DefaultClient.Do(req)
 				if err != nil {
 					t.Fatal(err)
@@ -226,7 +234,7 @@ func TestFetchOutlivesFirstReader(t *testing.T) {
 			if !both {
 				close(gate)
 				rest, err := io.ReadAll(b.Body)
-				if err != nil || !bytes.Equal(append(head, rest...), data) {
+				if err != nil || !bytes.Equal(append(head, rest...), data[:chunkSize]) {
 					t.Fatalf("B: %d bytes, %v; want the whole chunk", mid+len(rest), err)
 				}
 				srv.Close() // the seeder's handlers are over: the chunk is renamed by then
@@ -310,8 +318,8 @@ func TestShortChunkRefetched(t *testing.T) {
 	}
 	n := len(src.seen())
 	readAll(t, s, id, data)
-	if seen := src.seen()[n:]; !slices.Equal(seen, []string{"bytes=0-4194303"}) {
-		t.Fatalf("source saw %q, want chunk 0 alone", seen)
+	if seen := chunkRanges(src.seen()[n:]); !slices.Equal(seen, []string{"bytes=0-4194303"}) {
+		t.Fatalf("source saw chunks %q, want chunk 0 alone", seen)
 	}
 	if fi, err := os.Stat(p); err != nil || fi.Size() != chunkSize {
 		t.Fatalf("chunk 0: %v, %v", fi, err)

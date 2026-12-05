@@ -54,9 +54,24 @@ the dir.
   others; the last one to leave cancels it.
 - A chunk is written only after the source's `206` passed every check; a
   chunk on disk of the wrong size (the last is shorter) is removed and
-  fetched again.
+  fetched again, and so is one older than 24 h, or than the descriptor's
+  `max-age`.
+- The cache follows the source. A read from disk, at its start and at every
+  chunk further in the stream, needs the source's word on the version at
+  most 60 s old (per pod, in memory): any `206` of the source for the ID, or
+  a check `Range: bytes=0-0` with `If-Match` (`If-Unmodified-Since` without
+  a strong `ETag`). `gone`, `changed` or `denied` (from the check, a chunk
+  download or an exact read) removes the ID's chunks on the node; any other
+  refusal (`unreachable`, `busy`, `off`, …) is answered and nothing is read
+  from disk, nothing removed, nothing remembered.
+- fp is checked when chunk 0 is fetched: chunk 0 is not let out until its
+  edges (64 KiB each end; the tail beyond the chunk by a request of its own,
+  a file of one chunk whole) hash to the descriptor's `fp`, else `404
+  changed`. A read that starts later in the file, and chunk 0 read from
+  disk, are not checked again.
 - Not written: reads with `X-Role: vault`, descriptors with `no-store`,
-  the cache switched `off` (then not read either), and chunks past
+  answers of the source with `Cache-Control: no-store` or `private` (that
+  chunk), the cache switched `off` (then not read either), and chunks past
   `PER_TORRENT_CACHE_BUDGET` per ID; those misses go through a temp file
   removed after the answer.
 - Every 10 minutes `.tmp-*` files older than 10 minutes under

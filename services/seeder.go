@@ -57,10 +57,12 @@ type LinkSeeder struct {
 	budget       int64 // bytes of chunks one ID keeps on disk; 0: no ceiling
 	busyPerID    int
 	stop         chan struct{} // closed by Close: Serve's sweeps end
+	now          func() time.Time
 
-	mu       sync.Mutex
-	inflight map[string]int         // answers in progress by ID
-	fetches  map[string]*chunkFetch // chunk downloads by ID.number
+	mu        sync.Mutex
+	inflight  map[string]int         // answers in progress by ID
+	fetches   map[string]*chunkFetch // chunk downloads by ID.number
+	confirmed map[string]time.Time   // by ID: when the source last confirmed the version
 }
 
 func NewLinkSeeder(c *cli.Context, tom *TouchMap, lsm *LinkStoreMap, src *sourceClient, cache *cacheSwitch) (*LinkSeeder, error) {
@@ -77,8 +79,10 @@ func NewLinkSeeder(c *cli.Context, tom *TouchMap, lsm *LinkStoreMap, src *source
 		budget:       budget,
 		busyPerID:    busyPerID,
 		stop:         make(chan struct{}),
+		now:          time.Now,
 		inflight:     map[string]int{},
 		fetches:      map[string]*chunkFetch{},
+		confirmed:    map[string]time.Time{},
 	}, nil
 }
 

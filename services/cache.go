@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"code.cloudfoundry.org/bytefmt"
 	"github.com/pkg/errors"
@@ -67,9 +68,29 @@ func (s *LinkSeeder) keep(l *link, r *http.Request, dir string) bool {
 	return chunks*chunkSize < s.budget
 }
 
+// noStore reports whether a source's answer forbids keeping it: no-store or
+// private in Cache-Control, read as m2t reads it (magnet2torrent
+// server/probe_media.go:146-166). Its max-age is not read: the descriptor's
+// is.
+func noStore(h http.Header) bool {
+	for d := range strings.SplitSeq(strings.Join(h.Values("Cache-Control"), ","), ",") {
+		name, _, _ := strings.Cut(d, "=")
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "no-store", "private":
+			return true
+		}
+	}
+	return false
+}
+
+// chunkMaxAge is how long a chunk on disk is read, by its mtime; the
+// descriptor's max-age shortens it.
+const chunkMaxAge = 24 * time.Hour
+
 // hit is chunk n of l open from disk, or nil: the cache is off, the chunk is
-// not there, or its size is not the chunk's (cut short by a power loss, no
-// fsync), in which case it is removed and fetched again.
+// not there, it is older than chunkMaxAge or the descriptor's max-age, or its
+// size is not the chunk's (cut short by a power loss, no fsync); an old or
+// short chunk is removed and fetched again.
 func (s *LinkSeeder) hit(l *link, dir string, n int64) *os.File {
 	if s.cache.Off() {
 		return nil
@@ -79,7 +100,11 @@ func (s *LinkSeeder) hit(l *link, dir string, n int64) *os.File {
 	if err != nil {
 		return nil
 	}
-	if fi, err := f.Stat(); err != nil || fi.Size() != chunkLen(l.Src.Size, n) {
+	maxAge := chunkMaxAge
+	if l.MaxAge > 0 {
+		maxAge = min(maxAge, l.MaxAge)
+	}
+	if fi, err := f.Stat(); err != nil || fi.Size() != chunkLen(l.Src.Size, n) || s.now().Sub(fi.ModTime()) > maxAge {
 		_ = f.Close()
 		_ = os.Remove(p)
 		return nil
