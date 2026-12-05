@@ -188,7 +188,7 @@ func (lr *linkReader) Read(p []byte) (int, error) {
 	}
 	if lr.exact != nil && lr.pos == lr.exactAt && lr.pos <= lr.exactEnd {
 		n, err := lr.exact.Read(p[:min(int64(len(p)), lr.exactEnd-lr.pos+1)])
-		mt.bytes.WithLabelValues("rx", "source", "self").Add(float64(n))
+		lr.s.rx(lr.l.ID, n)
 		lr.sent(nil, n)
 		lr.pos += int64(n)
 		lr.exactAt = lr.pos

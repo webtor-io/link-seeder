@@ -70,6 +70,9 @@ type LinkSeeder struct {
 	fpOK      map[string]bool        // by ID (a version): its edges matched its fp on this pod
 	fpChecks  map[string]*fpCheck    // by ID: the check of its edges in progress
 	writers   map[string]writer      // by ID.number: the session that fetched the chunk
+
+	statsMu sync.Mutex
+	stats   map[string]*linkStat // by ID, while a stats stream of it is open
 }
 
 func NewLinkSeeder(c *cli.Context, tom *TouchMap, lsm *LinkStoreMap, src *sourceClient, cache *cacheSwitch) (*LinkSeeder, error) {
@@ -95,6 +98,7 @@ func NewLinkSeeder(c *cli.Context, tom *TouchMap, lsm *LinkStoreMap, src *source
 		fpOK:         map[string]bool{},
 		fpChecks:     map[string]*fpCheck{},
 		writers:      map[string]writer{},
+		stats:        map[string]*linkStat{},
 		hot:          newHotBytes(mt.hotBytes),
 	}, nil
 }
