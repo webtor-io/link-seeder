@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -76,5 +77,65 @@ func TestBanClosesCache(t *testing.T) {
 	}
 	if got := cacheTx(); got != tx {
 		t.Fatalf("tx from cache moved by %v", got-tx)
+	}
+}
+
+// banAfter is a client that, once it has n bytes, has the link banned and
+// waits out the map's TTL before it takes more.
+type banAfter struct {
+	*httptest.ResponseRecorder
+	n      int
+	banned *atomic.Bool
+	ttl    time.Duration
+}
+
+func (w *banAfter) Write(p []byte) (int, error) {
+	n, err := w.ResponseRecorder.Write(p)
+	if w.Body.Len() >= w.n && !w.banned.Load() {
+		w.banned.Store(true)
+		time.Sleep(w.ttl)
+	}
+	return n, err
+}
+
+// A ban reaches a response already open (W2-21): an open bytes=0- read of a
+// file of 3 chunks, banned once chunk 0 is sent, ends there, whether the
+// chunks come from the source or from disk; so does one whose record is
+// deleted.
+func TestBanCutsOpenRead(t *testing.T) {
+	quietLog(t)
+	data := fill(3 * chunkSize)
+	for _, c := range []struct {
+		name string
+		warm bool
+		err  error
+	}{
+		{"from the source", false, status.Error(codes.PermissionDenied, "banned")},
+		{"from disk", true, status.Error(codes.PermissionDenied, "banned")},
+		{"record deleted", false, status.Error(codes.NotFound, "no link")},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, _, id, _ := seedOne(t, data)
+			_, desc := mkMP4(t, data)
+			var banned atomic.Bool
+			s.lsm = newLinkStoreMap(50 * time.Millisecond)
+			s.lsm.pull = func(context.Context, string) ([]byte, error) {
+				if banned.Load() {
+					return nil, c.err
+				}
+				return desc, nil
+			}
+			if c.warm {
+				readAll(t, s, id, data)
+			}
+			w := &banAfter{ResponseRecorder: httptest.NewRecorder(), n: chunkSize, banned: &banned, ttl: 80 * time.Millisecond}
+			r := linkReq(http.MethodGet, id, "b.mp4", "bytes=0-")
+			ctx, cancel := context.WithCancel(r.Context())
+			defer cancel()
+			s.ServeHTTP(w, r.WithContext(ctx))
+			if w.Code != 206 || w.Body.Len() != chunkSize {
+				t.Fatalf("%d, %d bytes sent, want 206 cut after chunk 0 (%d of %d)", w.Code, w.Body.Len(), chunkSize, len(data))
+			}
+		})
 	}
 }

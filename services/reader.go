@@ -149,6 +149,15 @@ func (lr *linkReader) joinChunk(k int64) (class string, err error) {
 		lr.cur.leave(true) // read through: Read moves on at its end
 		lr.cur = nil
 	}
+	// A ban, a host denial or a record gone reaches a response already open
+	// at its next chunk (W2-21): the map asks the store at most every
+	// linkStoreTTL.
+	if _, err := lr.s.lsm.Get(lr.l.ID); err != nil {
+		if _, class := verdictOf(err); class != "" {
+			return class, nil
+		}
+		return classRefused, nil // no record: 404 like it
+	}
 	if err := lr.prepare(); err != nil {
 		return "", err
 	}

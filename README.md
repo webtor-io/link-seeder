@@ -30,7 +30,10 @@ In this order:
 The descriptor comes from torrent-store's `PullLink` and is kept 30 s per
 ID (1000 IDs); an error is not kept. The map is a lazymap with its default
 `Concurrency` of 10: at most 10 different IDs are pulled at once, readers of
-an ID being pulled wait without a slot.
+an ID being pulled wait without a slot. A response already open asks the map
+again before each chunk: a ban, a host denial or a deleted record reaches it
+within those 30 s, at its next chunk, and cuts it (a failed pull cuts it too,
+as it refuses a new read).
 
 Only the first range of a `Range` header is served, and it is what the
 source is asked for. A closed range of at most 256 KiB is asked as is and
@@ -129,7 +132,7 @@ the dir and every chunk download.
 | source temporarily failed: timeout, 5xx, 429 | `424`, `unreachable` / `busy` |
 | no source slot on the pod or for the site, session budget spent | `424`, `busy` |
 | this pod's disk failed (a chunk's temp file not made or not written; chunk 0's fp head and every other chunk's first byte are on disk before the status) | `500`, one Error line |
-| cut mid-body (also: 30 s per chunk, no slot or budget for the next chunk) | connection drop (THP resumes with `Range` and requires `206`) |
+| cut mid-body (also: 30 s per chunk, no slot or budget for the next chunk, a verdict refused at the next chunk) | connection drop (THP resumes with `Range` and requires `206`) |
 
 All but `building` (Э5) are answered now.
 
