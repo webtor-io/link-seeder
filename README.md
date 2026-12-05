@@ -7,20 +7,40 @@ source. The process follows torrent-web-seeder's: urfave/cli, common-services,
 its web server, log redaction, shard dirs with `.touch` and `.lock`, and the
 stall guard are copies (each file names its source revision).
 
-State of this skeleton: the store is not connected yet, so every read of a link
-answers `424` with `X-Link-Error: off`. This is also what stays when
-`TORRENT_STORE_SERVICE_HOST` is not set.
+Reads go through the source and temp files; the piece cache is not written
+yet, every chunk file is removed once its download ends. Without
+`TORRENT_STORE_SERVICE_HOST` every read of a link answers `424` with
+`X-Link-Error: off`.
 
 ## What it answers
+
+In this order:
 
 | Request | Answer |
 |---|---|
 | no `X-Info-Hash` and no ID in the path (the pod root) | `200`, body `link-seeder` |
-| `?stats` or `?done` with an ID | `404` |
-| `?warmup` with an ID | `200 text/event-stream`, no frames |
-| any other read with an ID | `424`, `X-Link-Error: off`, `Retry-After: 30` |
+| `X-Link-Seeder-Hop` set (our own request came back), or an ID that is not a link's | `404`, `refused`, before any verdict |
+| `?stats` or `?done` | `404`, no verdict |
+| `?warmup` | `200 text/event-stream`, no frames, no verdict |
+| not `GET` or `HEAD` | `405` |
+| verdict refused (table below) | its code |
+| path other than the descriptor's `name` (THP sends the path decoded) | `404` |
+| over 200 answers of the ID in progress on the pod | `503`, `X-Seeder-Reason: busy` |
+| `HEAD` | `200` from the descriptor (length, type), no source request |
+| `GET` | status decided by the source before the first byte, then the bytes |
 
-No request creates a dir under `DATA_DIR`. Every `424` carries `Retry-After: 30`.
+The descriptor comes from torrent-store's `PullLink` and is kept 30 s per
+ID (1000 IDs); an error is not kept. The map is a lazymap with its default
+`Concurrency` of 10: at most 10 different IDs are pulled at once, readers of
+an ID being pulled wait without a slot.
+
+Only the first range of a `Range` header is served, and it is what the
+source is asked for. A closed range of at most 256 KiB is asked as is and
+written nowhere; any other read goes by 4 MiB chunks at aligned offsets, one
+download per chunk on the pod, its readers reading the temp file
+(`<dir>/link/.tmp-*`) as it grows. An `If-Range` other than our `ETag` drops
+the `Range`. A cut mid-body drops the connection: THP resumes with
+`bytes=N-`.
 
 ## Response codes (the full set, as the later tasks fill it in)
 
@@ -37,7 +57,7 @@ No request creates a dir under `DATA_DIR`. Every `424` carries `Retry-After: 30`
 | source temporarily failed: timeout, 5xx, 429 | `424`, `unreachable` / `busy` |
 | cut mid-body | connection drop (THP resumes with `Range` and requires `206`) |
 
-Only `404`, `424 off` and the query answers above exist in this skeleton.
+All but `building` (Э5) are answered now.
 
 ## Flags
 
@@ -50,6 +70,8 @@ Only `404`, `424 off` and the query answers above exist in this skeleton.
 | `--link-deny-hosts-file` | `LINK_DENY_HOSTS_FILE` | none: no host denied | file of hosts whose links are refused (key `LINK_DENY_HOSTS` of ConfigMap `links`), re-read every 30s; `*` refuses every link; checked on every hop |
 | `--link-cache-file` | `LINK_CACHE_FILE` | none: the cache is on | file of the cache switch (key `cache` of ConfigMap `links`), re-read every 30s; `off` turns the piece cache off |
 | `--link-own-hosts` | `LINK_OWN_HOSTS` | none | our own hosts, comma-separated; a source or a redirect onto their sites (eTLD+1) is refused |
+| `--torrent-store-host` | `TORRENT_STORE_SERVICE_HOST`, `TORRENT_STORE_HOST` | none: every link read answers `424 off` | torrent-store gRPC host |
+| `--torrent-store-port` | `TORRENT_STORE_SERVICE_PORT`, `TORRENT_STORE_PORT` | `50051` | torrent-store gRPC port |
 | `--link-sources-allow-private` | `LINK_SOURCES_ALLOW_PRIVATE` | `false` | lets sources on private networks (RFC 1918, `fc00::/7`) be read; loopback, link-local and the other local classes stay refused |
 | probe, Prometheus, pprof, shutdown flags | as in common-services | `8081`, `8083`, `8082` | |
 
@@ -63,7 +85,11 @@ link deny hosts: off, LINK_DENY_HOSTS_FILE is not set
 link deny hosts: <path>, re-read every 30s
 link cache switch: off, LINK_CACHE_FILE is not set (the cache is on)
 link cache switch: <path>, re-read every 30s
+link store: off, TORRENT_STORE_SERVICE_HOST is not set (every link read answers 424 off)
 ```
+
+A torrent-store without `PullLink` (below 2.2) logs once
+`torrent-store has no PullLink, links are off`, and reads answer `424 off`.
 
 ## Metrics
 

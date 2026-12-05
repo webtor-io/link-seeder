@@ -15,6 +15,7 @@ func configure(app *cli.App) {
 	app.Flags = s.RegisterSeederFlags(app.Flags)
 	app.Flags = s.RegisterSourceFlags(app.Flags)
 	app.Flags = s.RegisterCacheFlags(app.Flags)
+	app.Flags = s.RegisterTorrentStoreFlags(app.Flags)
 	app.Action = run
 }
 
@@ -24,14 +25,19 @@ func run(c *cli.Context) error {
 	// Setting TouchMap
 	touchMap := s.NewTouchMap(c)
 
-	// Setting source client and cache switch: their start lines come now,
-	// LinkSeeder reads through them once it has the store.
+	// Setting source client and cache switch
 	sourceClient := s.NewSourceClient(c)
 	cacheSwitch := s.NewCacheSwitch(c)
-	_, _ = sourceClient, cacheSwitch
+
+	// Setting TorrentStore
+	torrentStore := s.NewTorrentStore(c)
+	defer torrentStore.Close()
+
+	// Setting LinkStoreMap (nil without TORRENT_STORE_SERVICE_HOST)
+	linkStoreMap := s.NewLinkStoreMap(torrentStore)
 
 	// Setting LinkSeeder
-	linkSeeder := s.NewLinkSeeder(c, touchMap)
+	linkSeeder := s.NewLinkSeeder(c, touchMap, linkStoreMap, sourceClient, cacheSwitch)
 
 	// Setting Web
 	web := s.NewWeb(c, linkSeeder)

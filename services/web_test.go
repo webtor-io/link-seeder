@@ -9,8 +9,7 @@ import (
 )
 
 func TestRootAnswers200(t *testing.T) {
-	data := t.TempDir()
-	s := NewLinkSeeder(testContext(t, data), testTouchMap(t, data))
+	s, _, _ := newTestSeeder(t, nil, nil)
 	rec := serve(s, httptest.NewRequest(http.MethodGet, "/", nil))
 	if rec.Code != 200 || rec.Body.String() != "link-seeder\n" {
 		t.Errorf("GET /: %d %q", rec.Code, rec.Body.String())

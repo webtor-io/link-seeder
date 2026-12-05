@@ -1,14 +1,19 @@
 package services
 
 import (
+	"context"
+	"crypto/sha1"
 	"fmt"
 	"net/http"
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
+	log "github.com/sirupsen/logrus"
 	"github.com/urfave/cli"
+	"github.com/webtor-io/torrent-store/links"
 )
 
 const StreamStallTimeoutFlag = "stream-stall-timeout"
@@ -30,15 +35,32 @@ func RegisterSeederFlags(f []cli.Flag) []cli.Flag {
 	)
 }
 
-// LinkSeeder answers THP's requests for link resources. Without a store every
-// read is refused 424 off; Task 3 connects the store.
+// LinkSeeder answers THP's requests for link resources: the descriptor from
+// torrent-store, the bytes from the link's source.
 type LinkSeeder struct {
 	tom          *TouchMap
 	stallTimeout time.Duration
+	lsm          *LinkStoreMap // nil: every read is 424 off
+	src          *sourceClient
+	cache        *cacheSwitch
+	busyPerID    int
+
+	mu       sync.Mutex
+	inflight map[string]int         // answers in progress by ID
+	fetches  map[string]*chunkFetch // chunk downloads by ID.number
 }
 
-func NewLinkSeeder(c *cli.Context, tom *TouchMap) *LinkSeeder {
-	return &LinkSeeder{tom: tom, stallTimeout: c.Duration(StreamStallTimeoutFlag)}
+func NewLinkSeeder(c *cli.Context, tom *TouchMap, lsm *LinkStoreMap, src *sourceClient, cache *cacheSwitch) *LinkSeeder {
+	return &LinkSeeder{
+		tom:          tom,
+		stallTimeout: c.Duration(StreamStallTimeoutFlag),
+		lsm:          lsm,
+		src:          src,
+		cache:        cache,
+		busyPerID:    busyPerID,
+		inflight:     map[string]int{},
+		fetches:      map[string]*chunkFetch{},
+	}
 }
 
 func (s *LinkSeeder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -48,21 +70,115 @@ func (s *LinkSeeder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprintln(w, "link-seeder")
 		return
 	}
-	q := r.URL.Query()
-	if _, ok := q["stats"]; ok {
-		http.NotFound(w, r)
+	// A request of ours to a source that came back through our own export
+	// host, and an ID of another class, end here: no verdict, no source.
+	if r.Header.Get(hopHeader) != "" || !links.Is(id) {
+		s.refuse(w, id, http.StatusNotFound, classRefused, nil)
 		return
 	}
-	if _, ok := q["warmup"]; ok {
+	q := r.URL.Query()
+	switch {
+	case q.Has("stats"), q.Has("done"):
+		http.NotFound(w, r)
+		return
+	case q.Has("warmup"):
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	if _, ok := q["done"]; ok {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+		return
+	}
+	l, err := s.lsm.Get(id)
+	if err != nil {
+		status, class := verdictOf(err)
+		s.refuse(w, id, status, class, err)
+		return
+	}
+	// THP sends the decoded path (torrent-web-seeder 8715643
+	// server/services/web_seeder.go:855-861).
+	if p := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/"), id+"/"); p != l.Name {
 		http.NotFound(w, r)
 		return
 	}
-	refuse(w, http.StatusFailedDependency, "off")
+	if !s.enter(id) {
+		w.Header().Set("X-Seeder-Reason", "busy")
+		s.refuse(w, id, http.StatusServiceUnavailable, "", nil)
+		return
+	}
+	defer s.exit(id)
+	if !serveHeaders(w, r, l.Name) {
+		w.Header().Set("Content-Type", l.Type)
+	}
+	etag := fmt.Sprintf("\"%x\"", sha1.Sum([]byte(id+l.Name)))
+	if ir := r.Header.Get("If-Range"); ir != "" && ir != etag {
+		r.Header.Del("Range")
+	}
+	// ServeContent would walk up to 200 ranges of one request; the first
+	// one alone is served, and it is what the source is asked for.
+	start, end, closed, ok := int64(0), l.Src.Size-1, false, true
+	if h := r.Header.Get("Range"); h != "" {
+		if start, end, closed, ok = firstRange(h, l.Src.Size); ok {
+			r.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+		} // else ServeContent answers 416 without a read
+	}
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	lr := newLinkReader(ctx, s, l)
+	defer lr.close()
+	// ServeContent writes the status before its first Read: a refusal of
+	// the source has to come now.
+	if r.Method == http.MethodGet && ok {
+		if class := lr.prime(start, end, closed && end-start+1 <= exactMax); class != "" {
+			if class == classLocal {
+				s.refuse(w, id, http.StatusInternalServerError, "", nil)
+			} else {
+				s.refuse(w, id, statusOf(class), class, nil)
+			}
+			return
+		}
+	}
+	// Only a read of the dir keeps <dir>.touch fresh: a dir-less exact
+	// read must not leave an orphan .touch.
+	var tom *TouchMap
+	if lr.dir != "" {
+		tom = s.tom
+	}
+	tw := NewTouchWriter(w, tom, id)
+	go watchStall(ctx, func() { cancel(); abortWrite(r) }, tw.LastWrite, s.stallTimeout, log.WithField("id", id))
+	serveWithValidators(tw, r, l.Name, time.Unix(0, 0), etag, lr)
+}
+
+// enter counts an answer of id in; false: busyPerID are in progress.
+func (s *LinkSeeder) enter(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.inflight[id] >= s.busyPerID {
+		return false
+	}
+	s.inflight[id]++
+	return true
+}
+
+func (s *LinkSeeder) exit(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.inflight[id]--; s.inflight[id] == 0 {
+		delete(s.inflight, id)
+	}
+}
+
+// refuse answers a read that is not served and logs it by id, class and
+// status, never by path: a name may come from the address.
+func (s *LinkSeeder) refuse(w http.ResponseWriter, id string, status int, class string, err error) {
+	e := log.WithFields(log.Fields{"id": id, "class": class, "status": status})
+	if err != nil {
+		e = e.WithError(err)
+	}
+	e.Info("refused a link read")
+	refuse(w, status, class)
 }
 
 // refuse answers a read that is not served: X-Link-Error names the class, and
