@@ -56,8 +56,10 @@ type LinkSeeder struct {
 	cache        *cacheSwitch
 	budget       int64 // bytes of chunks one ID keeps on disk; 0: no ceiling
 	busyPerID    int
+	chunkTimeout time.Duration
 	stop         chan struct{} // closed by Close: Serve's sweeps end
 	now          func() time.Time
+	budgets      budgets
 
 	mu        sync.Mutex
 	inflight  map[string]int         // answers in progress by ID
@@ -78,6 +80,7 @@ func NewLinkSeeder(c *cli.Context, tom *TouchMap, lsm *LinkStoreMap, src *source
 		cache:        cache,
 		budget:       budget,
 		busyPerID:    busyPerID,
+		chunkTimeout: chunkTimeout,
 		stop:         make(chan struct{}),
 		now:          time.Now,
 		inflight:     map[string]int{},
@@ -170,6 +173,7 @@ func (s *LinkSeeder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		tom = s.tom
 	}
 	tw := NewTouchWriter(w, tom, id)
+	tw.budgets, tw.session = &s.budgets, sessionKey(r)
 	go watchStall(ctx, func() { cancel(); abortWrite(r) }, tw.LastWrite, s.stallTimeout, log.WithField("id", id))
 	serveWithValidators(tw, r, l.Name, time.Unix(0, 0), etag, lr)
 }

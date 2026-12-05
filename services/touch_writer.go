@@ -1,4 +1,5 @@
-// Copied from torrent-web-seeder 8715643 server/services/touch_writer.go.
+// Copied from torrent-web-seeder 8715643 server/services/touch_writer.go;
+// the session budget (budgets, session) is link-seeder's own.
 
 package services
 
@@ -18,6 +19,9 @@ type TouchWriter struct {
 	// lastWrite is the unix-nano time of the last Write; the stall guard
 	// reads it to tell a stream that is still moving from one that is not.
 	lastWrite atomic.Int64
+	// budgets, unless nil, counts the bytes written as sent to session.
+	budgets *budgets
+	session string
 }
 
 // LastWrite returns when the response last made progress (zero: never).
@@ -52,7 +56,11 @@ func (w *TouchWriter) Write(p []byte) (int, error) {
 		_, _ = w.tom.Touch(w.h)
 	}
 	w.lastWrite.Store(time.Now().UnixNano())
-	return w.ResponseWriter.Write(p)
+	n, err := w.ResponseWriter.Write(p)
+	if w.budgets != nil {
+		w.budgets.sent(w.session, int64(n))
+	}
+	return n, err
 }
 
 func (w *TouchWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {

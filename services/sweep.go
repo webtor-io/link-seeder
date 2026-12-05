@@ -38,7 +38,7 @@ func (s *LinkSeeder) Close() {
 // shard dirs, any other DATA_DIR is the one dir. Torrent and upload dirs are
 // not links' and are left alone.
 // The confirmations older than confirmEvery go too: they would be asked
-// again anyway.
+// again anyway; and the session budgets that have not moved for an hour.
 func (s *LinkSeeder) sweep(now time.Time) {
 	tmps, _ := filepath.Glob(filepath.Join(s.tom.p, links.Prefix+"*", "link", ".tmp-*"))
 	for _, p := range tmps {
@@ -46,6 +46,7 @@ func (s *LinkSeeder) sweep(now time.Time) {
 			_ = os.Remove(p)
 		}
 	}
+	s.budgets.sweep(now)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for id, at := range s.confirmed {

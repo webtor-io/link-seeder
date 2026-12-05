@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -131,9 +132,10 @@ type source struct {
 }
 
 type sourceClient struct {
-	http *http.Client
-	deny *links.DenyFile
-	own  map[string]bool // links.Site of our own hosts
+	http  *http.Client
+	deny  *links.DenyFile
+	own   map[string]bool // links.Site of our own hosts
+	slots *slots
 }
 
 // newSourceClient reads sources through dial; nil dials with sourceControl.
@@ -159,8 +161,9 @@ func newSourceClient(deny *links.DenyFile, own []string, allowPrivate bool, dial
 			},
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		deny: deny,
-		own:  sites,
+		deny:  deny,
+		own:   sites,
+		slots: newSlots(sourceSlots, hostSlots),
 	}
 }
 
@@ -198,7 +201,10 @@ func (c *sourceClient) checkHop(u *url.URL) string {
 
 // fetch asks src for bytes [start, end] under src's validator, following up
 // to maxRedirects redirects. With class "" resp is a 206 of exactly those
-// bytes of that version, its body unread; the caller closes it.
+// bytes of that version, its body unread; the caller closes it. A slot of
+// the hop's site is held from before its request until the body is closed;
+// a hop onto another site trades it for one of that site, and none free is
+// busy.
 func (c *sourceClient) fetch(ctx context.Context, src source, start, end int64) (resp *http.Response, class string) {
 	u, err := url.Parse(src.URL)
 	if err != nil {
@@ -213,10 +219,24 @@ func (c *sourceClient) fetch(ctx context.Context, src source, start, end int64) 
 	} else if src.MTime != "" {
 		h.Set("If-Unmodified-Since", src.MTime)
 	}
+	site, release := "", func() {}
+	defer func() {
+		if resp == nil {
+			release()
+		}
+	}()
 	for hop := 0; ; hop++ {
 		host := u.Hostname()
 		if class = c.checkHop(u); class != "" {
 			return nil, c.refuse(host, 0, class, nil)
+		}
+		if s := links.Site(host); s != site {
+			release()
+			next, ok := c.slots.try(s)
+			if !ok {
+				return nil, c.refuse(host, 0, classBusy, nil)
+			}
+			site, release = s, next
 		}
 		resp, err = c.http.Do((&http.Request{Method: http.MethodGet, URL: u, Header: h.Clone()}).WithContext(ctx))
 		if err != nil {
@@ -240,8 +260,20 @@ func (c *sourceClient) fetch(ctx context.Context, src source, start, end int64) 
 			_ = resp.Body.Close()
 			return nil, c.refuse(host, resp.StatusCode, class, nil)
 		}
+		resp.Body = slotBody{resp.Body, release}
 		return resp, ""
 	}
+}
+
+// slotBody is a source's body that gives its slot back once closed.
+type slotBody struct {
+	io.ReadCloser
+	release func()
+}
+
+func (b slotBody) Close() error {
+	defer b.release()
+	return b.ReadCloser.Close()
 }
 
 // judge is the class of an answer that is not a redirect: "" for a 206 of

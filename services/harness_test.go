@@ -3,6 +3,7 @@ package services
 import (
 	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -32,13 +33,26 @@ func fill(n int) []byte {
 // mkLink is the descriptor rest-api stores for content at src, and its ID.
 func mkLink(t *testing.T, src, name, typ string, content []byte, etag, mtime string) (id string, desc []byte) {
 	t.Helper()
+	return mkLinkAt(t, src, name, typ, bytes.NewReader(content), int64(len(content)), etag, mtime)
+}
+
+// mkLinkAt is mkLink of size bytes read from content.
+func mkLinkAt(t *testing.T, src, name, typ string, content io.ReaderAt, size int64, etag, mtime string) (id string, desc []byte) {
+	t.Helper()
 	norm, err := links.Normalize(src)
 	if err != nil {
 		t.Fatal(err)
 	}
-	size := int64(len(content))
-	head := content[:min(size, links.Edge)]
-	tail := content[size-min(links.Edge, size-int64(len(head))):]
+	read := func(off, n int64) []byte {
+		b := make([]byte, n)
+		if got, err := content.ReadAt(b, off); int64(got) != n {
+			t.Fatal(err)
+		}
+		return b
+	}
+	head := read(0, min(size, links.Edge))
+	tailLen := min(links.Edge, size-int64(len(head)))
+	tail := read(size-tailLen, tailLen)
 	fp, err := links.ContentFP(size, head, tail)
 	if err != nil {
 		t.Fatal(err)

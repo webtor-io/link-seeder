@@ -78,6 +78,27 @@ the dir.
   `<shard>/a71016d62482*/link/` (left by a pod killed mid-download) are
   removed.
 
+## Limits at the edge
+
+- Requests to sources: at most 64 open on a pod, at most 16 of them to one
+  site (eTLD+1 of the hop, compared as `LINK_DENY_HOSTS` compares hosts).
+  Chunk downloads, exact reads, fp's tail and the 60 s check all take a
+  slot before the request and hold it until the body is closed; a redirect
+  onto another site trades it for one of that site. No slot free: `424
+  busy` before the first byte, a cut mid-stream. Nothing waits for a slot.
+- A chunk download or an exact read lasts at most 30 s from its start:
+  until the source's answer passed its checks that is `424 unreachable`,
+  after it a cut, and the temp file is removed.
+- A session (`X-Session-ID`, else `X-Uid`, else one budget shared by every
+  request without either) may have asked sources for at most 16 MiB more
+  than it was sent. A new chunk download or exact read counts its length
+  when it starts; joining a running download, a read from disk, a refusal
+  of the source without a body, fp's tail and the check count nothing.
+  Over the budget: `424 busy`, or a cut mid-stream. A budget that has not
+  moved for an hour goes with the 10-minute sweep.
+- No readahead: a chunk is asked for only when a reader reaches it. Chunks
+  are never held in memory.
+
 ## Response codes (the full set, as the later tasks fill it in)
 
 | State | Answer |
@@ -91,7 +112,8 @@ the dir.
 | build not ready | `424`, `building`, `Retry-After` |
 | source refused: 404/410, 401/403, other length or validator, 200 on a Range, non-public address, port, own domain, label | `404`, `gone` / `denied` / `changed` / `no_range` / `refused` |
 | source temporarily failed: timeout, 5xx, 429 | `424`, `unreachable` / `busy` |
-| cut mid-body | connection drop (THP resumes with `Range` and requires `206`) |
+| no source slot on the pod or for the site, session budget spent | `424`, `busy` |
+| cut mid-body (also: 30 s per chunk, no slot or budget for the next chunk) | connection drop (THP resumes with `Range` and requires `206`) |
 
 All but `building` (Э5) are answered now.
 

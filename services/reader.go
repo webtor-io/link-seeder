@@ -25,12 +25,13 @@ type linkReader struct {
 	ctx context.Context // of the response
 	pos int64
 
-	exact    io.ReadCloser // the source's body of [exactAt, exactEnd]
-	exactAt  int64
-	exactEnd int64
-	dir      string
-	lock     *os.File // dir's .lock, shared: the cleaner leaves the dir alone
-	cur      *chunkFetch
+	exact     io.ReadCloser // the source's body of [exactAt, exactEnd]
+	exactAt   int64
+	exactEnd  int64
+	exactEnds context.CancelFunc // the exact read's deadline
+	dir       string
+	lock      *os.File // dir's .lock, shared: the cleaner leaves the dir alone
+	cur       *chunkFetch
 }
 
 func newLinkReader(ctx context.Context, s *LinkSeeder, l *link, r *http.Request) *linkReader {
@@ -50,14 +51,22 @@ func (lr *linkReader) prime(start, end int64, exact bool) string {
 		}
 	}
 	if exact {
-		resp, class := lr.s.src.fetch(lr.ctx, lr.l.Src, start, end)
+		// Within the session's budget and chunkTimeout from its start.
+		session, n := sessionKey(lr.r), end-start+1
+		if !lr.s.budgets.take(session, n) {
+			return classBusy
+		}
+		ctx, cancel := context.WithTimeout(lr.ctx, lr.s.chunkTimeout)
+		resp, class := lr.s.src.fetch(ctx, lr.l.Src, start, end)
 		if class != "" {
+			cancel()
+			lr.s.budgets.refund(session, n)       // no byte came
 			dir, _ := GetDir(lr.s.tom.p, lr.l.ID) // a "no" drops the ID's chunks
 			lr.s.answered(lr.l.ID, dir, class)
 			return class
 		}
 		lr.s.answered(lr.l.ID, "", "")
-		lr.exact, lr.exactAt, lr.exactEnd = resp.Body, start, end
+		lr.exact, lr.exactAt, lr.exactEnd, lr.exactEnds = resp.Body, start, end, cancel
 		return ""
 	}
 	class, err := lr.joinChunk(start / chunkSize)
@@ -126,7 +135,8 @@ func (lr *linkReader) fromDisk(k int64) (onDisk bool, class string) {
 
 // joinChunk leaves the current chunk and takes chunk k: from disk once the
 // source confirms the version, else from its download. class is the
-// source's refusal to confirm it.
+// source's refusal to confirm it, or busy when the session may not start a
+// download. Only the chunk the position is in is taken: none ahead.
 func (lr *linkReader) joinChunk(k int64) (class string, err error) {
 	if lr.cur != nil {
 		lr.cur.leave()
@@ -144,6 +154,9 @@ func (lr *linkReader) joinChunk(k int64) (class string, err error) {
 		return "", nil
 	}
 	f, err := lr.s.join(lr.l, lr.r, lr.dir, k)
+	if errors.Is(err, errBudget) {
+		return classBusy, nil
+	}
 	if err != nil {
 		return "", err
 	}
@@ -202,6 +215,7 @@ func (lr *linkReader) Seek(offset int64, whence int) (int64, error) {
 func (lr *linkReader) close() {
 	if lr.exact != nil {
 		_ = lr.exact.Close()
+		lr.exactEnds()
 	}
 	if lr.cur != nil {
 		lr.cur.leave()

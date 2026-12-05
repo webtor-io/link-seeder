@@ -23,13 +23,19 @@ const (
 	// busyPerID is how many answers of one ID a pod gives at once; more is
 	// 503 busy, which THP retries once on the spare pod of the node.
 	busyPerID = 200
-	// chunkTimeout bounds a chunk's download, headers and body.
+	// chunkTimeout bounds a chunk's download and an exact read, headers and
+	// body, from their start.
 	chunkTimeout = 30 * time.Second
 )
 
-// errChunkRefused: the download of a chunk a reader had joined was refused
-// before its first byte.
-var errChunkRefused = errors.New("link chunk refused by its source")
+var (
+	// errChunkRefused: the download of a chunk a reader had joined was
+	// refused before its first byte.
+	errChunkRefused = errors.New("link chunk refused by its source")
+	// errBudget: the session that would start a download has asked sources
+	// for sessionSlack more than it was sent.
+	errBudget = errors.New("link session budget spent")
+)
 
 // chunkFetch is the one download of chunk n of a link on this pod. It writes
 // a temp file; its readers read the file as it grows. It runs on its own
@@ -44,6 +50,7 @@ type chunkFetch struct {
 	file     *os.File
 	dir      string // the link's dir
 	keep     string // the chunk's path the complete file is renamed to; "": not kept
+	session  string // the budget the download was taken from
 	cancel   context.CancelFunc
 	finished chan struct{} // closed once the download is over and the temp file renamed or removed
 	readers  int           // under s.mu
@@ -58,7 +65,8 @@ type chunkFetch struct {
 }
 
 // join is the download of chunk n of l, started for r if none runs; the
-// caller is one more reader and must leave.
+// caller is one more reader and must leave. Joining a download is free; a
+// new one is taken from r's session budget, else errBudget.
 func (s *LinkSeeder) join(l *link, r *http.Request, dir string, n int64) (*chunkFetch, error) {
 	key := l.ID + "." + strconv.FormatInt(n, 10)
 	s.mu.Lock()
@@ -67,14 +75,19 @@ func (s *LinkSeeder) join(l *link, r *http.Request, dir string, n int64) (*chunk
 		f.readers++
 		return f, nil
 	}
+	size, session := chunkLen(l.Src.Size, n), sessionKey(r)
+	if !s.budgets.take(session, size) {
+		return nil, errBudget
+	}
 	file, err := os.CreateTemp(filepath.Join(dir, "link"), ".tmp-"+chunkName(l.VK8, n)+"-*")
 	if err != nil {
+		s.budgets.refund(session, size)
 		return nil, err
 	}
 	// Not r's context: the readers who join later read on when r leaves.
-	ctx, cancel := context.WithTimeout(context.Background(), chunkTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), s.chunkTimeout)
 	f := &chunkFetch{
-		s: s, key: key, n: n, size: chunkLen(l.Src.Size, n),
+		s: s, key: key, n: n, size: size, session: session,
 		file: file, dir: dir, cancel: cancel, finished: make(chan struct{}), readers: 1,
 	}
 	f.cond = sync.NewCond(&f.mu)
@@ -94,6 +107,9 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 	defer f.cancel()
 	start := f.n * chunkSize
 	resp, class := f.s.src.fetch(ctx, l.Src, start, start+f.size-1)
+	if class != "" {
+		f.s.budgets.refund(f.session, f.size) // no byte came
+	}
 	keep := f.keep
 	var got int64
 	var err error
