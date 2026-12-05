@@ -116,6 +116,7 @@ the dir.
 | source refused: 404/410, 401/403, other length or validator, 200 on a Range, non-public address, port, own domain, label | `404`, `gone` / `denied` / `changed` / `no_range` / `refused` |
 | source temporarily failed: timeout, 5xx, 429 | `424`, `unreachable` / `busy` |
 | no source slot on the pod or for the site, session budget spent | `424`, `busy` |
+| this pod's disk failed (a chunk's temp file not made or not written; chunk 0's fp head and every other chunk's first byte are on disk before the status) | `500`, one Error line |
 | cut mid-body (also: 30 s per chunk, no slot or budget for the next chunk) | connection drop (THP resumes with `Range` and requires `206`) |
 
 All but `building` (Э5) are answered now.

@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -35,6 +36,9 @@ var (
 	// errBudget: the session that would start a download has asked sources
 	// for sessionSlack more than it was sent.
 	errBudget = errors.New("link session budget spent")
+	// errLocalWrite: a write to the chunk's temp file failed: this pod's
+	// disk, not the source.
+	errLocalWrite = errors.New("failed to write a link chunk")
 )
 
 // chunkFetch is the one download of chunk n of a link on this pod. It writes
@@ -123,8 +127,16 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 		}
 		if f.n == 0 {
 			// Ready once fp is checked: no byte of other content goes out.
-			if got, class, err = f.checkFP(ctx, l, resp.Body); err != nil {
-				class = classUnreachable
+			got, class, err = f.checkFP(ctx, l, resp.Body)
+		} else {
+			// Ready once the first byte is on disk: a disk that fails is
+			// 500 before the 206 goes out, not a cut after it.
+			got, err = io.CopyN(f, resp.Body, 1)
+		}
+		if err != nil {
+			class = classUnreachable
+			if errors.Is(err, errLocalWrite) {
+				class = classLocal
 			}
 		}
 	}
@@ -154,7 +166,12 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 		f.s.mu.Unlock()
 	}
 	if err != nil && !errors.Is(err, context.Canceled) {
-		log.WithFields(log.Fields{"id": l.ID, "chunk": f.n}).WithError(cause(err)).Warn("link chunk cut")
+		e := log.WithFields(log.Fields{"id": l.ID, "chunk": f.n}).WithError(cause(err))
+		if errors.Is(err, errLocalWrite) {
+			e.Error("failed to write a link chunk")
+		} else {
+			e.Warn("link chunk cut")
+		}
 	}
 	// Its readers read on through the fd, renamed or removed.
 	if keep == "" || class != "" || err != nil || os.Rename(f.file.Name(), keep) != nil {
@@ -169,9 +186,15 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 	f.mu.Unlock()
 }
 
+// writeFile is (*os.File).Write; a test makes it fail as a full disk does.
+var writeFile = (*os.File).Write
+
 // Write appends the source's bytes to the temp file and wakes the readers.
 func (f *chunkFetch) Write(p []byte) (int, error) {
-	n, err := f.file.Write(p)
+	n, err := writeFile(f.file, p)
+	if err != nil {
+		err = fmt.Errorf("%w: %w", errLocalWrite, err)
+	}
 	mt.bytes.WithLabelValues("rx", "source", "self").Add(float64(n))
 	f.mu.Lock()
 	f.written += int64(n)

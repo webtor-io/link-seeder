@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 )
@@ -414,5 +415,45 @@ func TestDirGoneWhileLocking(t *testing.T) {
 	_ = lock.Close()
 	if rec := <-res; rec.Code != 206 || !bytes.Equal(rec.Body.Bytes(), data) {
 		t.Fatalf("%d, %d bytes", rec.Code, rec.Body.Len())
+	}
+}
+
+// A write to the chunk's temp file that fails (a full or failing disk) is
+// this pod's failure: 500 with one Error line, not the source's unreachable.
+// Chunk 1 writes its first byte before its 206 goes out.
+func TestLocalWriteFails(t *testing.T) {
+	quietLog(t)
+	data := fill(6 << 20)
+	for _, rng := range []string{"bytes=0-", "bytes=4194304-"} {
+		t.Run(rng, func(t *testing.T) {
+			hook := logtest.NewGlobal()
+			defer hook.Reset()
+			s, dataDir, id, _ := seedOne(t, data)
+			before := series(t, prometheus.DefaultGatherer)
+			writeFile = func(*os.File, []byte) (int, error) { return 0, syscall.ENOSPC }
+			rec := serve(s, linkReq(http.MethodGet, id, "b.mp4", rng))
+			writeFile = (*os.File).Write
+			if rec.Code != 500 || rec.Header().Get("X-Link-Error") != "" {
+				t.Fatalf("%d %q, want 500 without X-Link-Error", rec.Code, rec.Header().Get("X-Link-Error"))
+			}
+			if d := delta(t, before); d["link_seeder_requests_total{outcome=error}"] != 1 || d["link_seeder_requests_total{outcome=ok}"] != 0 {
+				t.Fatalf("requests_total moved %v, want error +1", d)
+			}
+			var errs, warns []string
+			for _, e := range hook.AllEntries() {
+				switch e.Level {
+				case logrus.ErrorLevel:
+					errs = append(errs, e.Message)
+				case logrus.WarnLevel:
+					warns = append(warns, e.Message)
+				}
+			}
+			if !slices.Equal(errs, []string{"failed to write a link chunk"}) || len(warns) != 0 {
+				t.Fatalf("Error lines %q, Warn lines %q; want one Error line", errs, warns)
+			}
+			if files := linkFiles(t, dataDir); len(files) != 0 {
+				t.Fatalf("files %q", files)
+			}
+		})
 	}
 }
