@@ -102,6 +102,15 @@ func verdictOf(err error) (int, string) {
 	return http.StatusFailedDependency, classVerdict
 }
 
+// storeClass is the class of a verdict refused with err: verdictOf's, refused
+// for no record (404 like it).
+func storeClass(err error) string {
+	if _, class := verdictOf(err); class != "" {
+		return class
+	}
+	return classRefused
+}
+
 // hostDeniedIn reports whether st carries torrent-store's ErrorInfo of
 // host_denied.
 func hostDeniedIn(st *status.Status) bool {

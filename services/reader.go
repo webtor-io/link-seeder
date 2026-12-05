@@ -155,10 +155,7 @@ func (lr *linkReader) joinChunk(k int64) (class string, err error) {
 	// at its next chunk (W2-21): the map asks the store at most every
 	// linkStoreTTL.
 	if _, err := lr.s.lsm.Get(lr.l.ID); err != nil {
-		if _, class := verdictOf(err); class != "" {
-			return class, nil
-		}
-		return classRefused, nil // no record: 404 like it
+		return storeClass(err), nil
 	}
 	if err := lr.prepare(); err != nil {
 		return "", err

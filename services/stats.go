@@ -1,10 +1,13 @@
 package services
 
 import (
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 // rateWindow is how many whole seconds source.rate is the mean of.
@@ -13,11 +16,45 @@ const rateWindow = 5
 // rxSecond is the bytes read from the source in unix second sec.
 type rxSecond struct{ sec, n int64 }
 
+// statFrame is a statupdate frame of the stats stream: every field always,
+// as the seeder's.
+type statFrame struct {
+	Total     int64      `json:"total"`
+	Completed int64      `json:"completed"`
+	Peers     int        `json:"peers"`
+	Seeders   int        `json:"seeders"`
+	Leechers  int        `json:"leechers"`
+	Status    int        `json:"status"`
+	Live      bool       `json:"live"`
+	Source    sourceStat `json:"source"`
+}
+
+// sourceStat is the frame's word on the link's source.
+type sourceStat struct {
+	Host      string `json:"host"`
+	State     string `json:"state"`
+	Rate      int64  `json:"rate"`
+	CheckedAt int64  `json:"checked_at"`
+}
+
 // linkStat is the state of the stats streams of one ID on the pod.
 type linkStat struct {
 	id   string
 	refs int                      // under s.statsMu
 	rx   [rateWindow + 1]rxSecond // under s.statsMu: bytes read from the source, by unix second
+
+	// Under mu, the frame's computation: one per ID for all its streams.
+	mu    sync.Mutex
+	at    time.Time // when frame was computed
+	frame statFrame
+	l     *link // the last descriptor: host and size stay when the store refuses
+	// The store's refusal, held linkStoreTTL from storeAt.
+	store   string
+	storeAt time.Time
+	// The source's last answer seen: it only moves forward, so a sweep of the
+	// answer does not take the frame back to "".
+	state    string
+	answerAt time.Time
 }
 
 // openStat counts one more stats stream of id in and is the ID's one entry.
@@ -76,6 +113,51 @@ func (s *LinkSeeder) rate(e *linkStat) int64 {
 		}
 	}
 	return sum / rateWindow
+}
+
+// frameOf is e's frame, computed at most once a second. A refusal of the
+// store is asked again only after linkStoreTTL, and with one the disk is not
+// looked at.
+func (s *LinkSeeder) frameOf(e *linkStat) statFrame {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := s.now()
+	if now.Sub(e.at) < time.Second {
+		return e.frame
+	}
+	if e.store == "" || now.Sub(e.storeAt) >= linkStoreTTL {
+		if l, err := s.lsm.Get(e.id); err != nil {
+			e.store, e.storeAt = storeClass(err), now
+		} else {
+			e.store, e.l = "", l
+		}
+	}
+	if st, at := s.lastAnswer(e.id); !at.Before(e.answerAt) {
+		e.state, e.answerAt = st, at
+	}
+	f := statFrame{Status: 1, Source: sourceStat{State: e.state, Rate: s.rate(e)}}
+	if !e.answerAt.IsZero() {
+		f.Source.CheckedAt = e.answerAt.Unix()
+	}
+	if e.l != nil {
+		f.Total, f.Source.Host = e.l.Src.Size, hostOf(e.l)
+	}
+	if e.store != "" {
+		f.Source.State = e.store
+	} else {
+		f.Completed = s.cached(e.l)
+	}
+	e.at, e.frame = now, f
+	return f
+}
+
+// hostOf is the host of l's source.
+func hostOf(l *link) string {
+	u, err := url.Parse(l.Src.URL)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
 }
 
 // cached is the bytes of l's chunks on the node's disk a read would take:

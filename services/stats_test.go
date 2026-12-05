@@ -1,11 +1,17 @@
 package services
 
 import (
+	"context"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/pkg/errors"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestSourceRate(t *testing.T) {
@@ -134,5 +140,155 @@ func TestCachedOff(t *testing.T) {
 	s.cache = cacheOff(t)
 	if got := s.cached(l); got != 0 {
 		t.Fatalf("the cache is off, nothing is read from disk: %d", got)
+	}
+}
+
+func TestStatsFrame(t *testing.T) {
+	quietLog(t)
+	data := fill(6 << 20)
+	s, _, id, _ := seedOne(t, data)
+	clk := testClock(s)
+	t0 := s.now()
+	e := s.openStat(id)
+	defer s.closeStat(id)
+	first := s.frameOf(e)
+	if want := (statFrame{Total: 6 << 20, Status: 1, Source: sourceStat{Host: "files.example.org"}}); first != want {
+		t.Fatalf("first frame %+v, want %+v", first, want)
+	}
+	readAll(t, s, id, data)
+	waitFetches(t, s) // a reader may finish before its chunk is renamed in
+	if f := s.frameOf(e); f != first {
+		t.Fatalf("recomputed within the second: %+v", f)
+	}
+	clk.Add(int64(time.Second))
+	want := statFrame{Total: 6 << 20, Completed: 6 << 20, Status: 1, Source: sourceStat{
+		Host: "files.example.org", State: "ok", Rate: 6 << 20 / 5, CheckedAt: t0.Unix()}}
+	if f := s.frameOf(e); f != want {
+		t.Fatalf("after the read %+v, want %+v", f, want)
+	}
+}
+
+func TestStatsStoreVerdict(t *testing.T) {
+	quietLog(t)
+	id, _ := mkMP4(t, fill(1000))
+	for _, c := range []struct {
+		name  string
+		err   error
+		class string
+	}{
+		{"no record", status.Error(codes.NotFound, "no link"), classRefused},
+		{"ban", status.Error(codes.PermissionDenied, "banned"), classBlocked},
+		{"host denied", hostDenied("torrent-store"), classOff},
+		{"store down", status.Error(codes.Unavailable, "store down"), classVerdict},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, _, _ := newTestSeeder(t, nil, nil)
+			var pulls atomic.Int64
+			s.lsm.pull = func(context.Context, string) ([]byte, error) {
+				pulls.Add(1)
+				return nil, errors.Wrap(c.err, "failed to pull link from the torrent store")
+			}
+			clk := testClock(s)
+			e := s.openStat(id)
+			defer s.closeStat(id)
+			if f := s.frameOf(e); f != (statFrame{Status: 1, Source: sourceStat{State: c.class}}) {
+				t.Fatalf("%+v, want %s and nothing else", f, c.class)
+			}
+			for range 29 {
+				clk.Add(int64(time.Second))
+				s.frameOf(e)
+			}
+			if n := pulls.Load(); n != 1 {
+				t.Fatalf("%d pulls within 30 s, want 1: the refusal is held", n)
+			}
+			clk.Add(int64(time.Second))
+			s.frameOf(e)
+			if n := pulls.Load(); n != 2 {
+				t.Fatalf("%d pulls at 30 s, want 2", n)
+			}
+		})
+	}
+}
+
+// Without a store every link is off, and the disk is not looked at.
+func TestStatsNoStore(t *testing.T) {
+	data := t.TempDir()
+	s, err := NewLinkSeeder(testContext(t, data), testTouchMap(t, data), nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := s.openStat(lsID)
+	if f := s.frameOf(e); f != (statFrame{Status: 1, Source: sourceStat{State: classOff}}) {
+		t.Fatalf("%+v", f)
+	}
+	if ents, _ := os.ReadDir(data); len(ents) != 0 {
+		t.Fatalf("a refused ID made %d entries in DATA_DIR", len(ents))
+	}
+}
+
+// Review Focus 2: a ban lands while the page is open.
+func TestStatsBanWhileOpen(t *testing.T) {
+	quietLog(t)
+	data := fill(6 << 20)
+	s, _, id, src := seedOne(t, data)
+	_, desc := mkMP4(t, data)
+	var banned atomic.Bool
+	s.lsm = newLinkStoreMap(50 * time.Millisecond)
+	s.lsm.pull = func(context.Context, string) ([]byte, error) {
+		if banned.Load() {
+			return nil, status.Error(codes.PermissionDenied, "banned")
+		}
+		return desc, nil
+	}
+	readAll(t, s, id, data)
+	waitFetches(t, s) // a reader may finish before its chunk is renamed in
+	clk := testClock(s)
+	e := s.openStat(id)
+	defer s.closeStat(id)
+	if f := s.frameOf(e); f.Completed != 6<<20 {
+		t.Fatalf("before the ban %+v", f)
+	}
+	banned.Store(true)
+	time.Sleep(80 * time.Millisecond) // the descriptor's TTL in lsm
+	clk.Add(int64(time.Second))
+	f := s.frameOf(e)
+	if f.Source.State != classBlocked || f.Source.Host != "files.example.org" || f.Total != 6<<20 || f.Completed != 0 {
+		t.Fatalf("after the ban %+v, want blocked, host and size kept, 0 in cache", f)
+	}
+	_ = src // Task 5 asserts the source is not asked after the ban
+}
+
+// A sweep forgets the source's answer; the frame keeps it, so it does not go
+// back to "" until the next answer.
+func TestStatsStateOnlyForward(t *testing.T) {
+	quietLog(t)
+	data := fill(1000)
+	s, _, id, _ := seedOne(t, data)
+	clk := testClock(s)
+	t0 := s.now()
+	readAll(t, s, id, data)
+	e := s.openStat(id)
+	defer s.closeStat(id)
+	if f := s.frameOf(e); f.Source.State != "ok" || f.Source.CheckedAt != t0.Unix() {
+		t.Fatalf("before the sweep %+v, want ok at t0", f)
+	}
+	clk.Add(int64(confirmEvery))
+	s.sweep(s.now())
+	if st, _ := s.lastAnswer(id); st != "" {
+		t.Fatalf("the sweep kept the answer %q", st)
+	}
+	if f := s.frameOf(e); f.Source.State != "ok" || f.Source.CheckedAt != t0.Unix() {
+		t.Fatalf("after the sweep %+v, want ok at t0", f)
+	}
+	// Two answers in one instant of the clock: the frame takes the later.
+	clk.Add(int64(time.Second))
+	s.answered(context.Background(), id, "", classBusy)
+	if f := s.frameOf(e); f.Source.State != classBusy {
+		t.Fatalf("after busy %+v", f)
+	}
+	s.answered(context.Background(), id, "", "")
+	clk.Add(int64(time.Second))
+	if f := s.frameOf(e); f.Source.State != "ok" {
+		t.Fatalf("after ok in the same instant %+v, want ok", f)
 	}
 }
