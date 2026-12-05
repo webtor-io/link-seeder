@@ -580,6 +580,54 @@ func TestReadRefusalRemembered(t *testing.T) {
 	}
 }
 
+// Review Focus #1 at both callers of answered: a viewer who leaves before
+// the source answers leaves no refusal, neither by an exact read nor by a
+// chunk download its leaving cancels (mid-stream: a reader in prime waits
+// for the answer). The source answers neither until the request is gone.
+func TestLeftReadKeepsNoRefusal(t *testing.T) {
+	quietLog(t)
+	data := fill(chunkSize + 1000)
+	for _, c := range []struct {
+		name, rng, held, want string
+	}{
+		{"exact read", "bytes=0-0", "bytes=0-0", ""},
+		// Chunk 0 confirms the source; the viewer leaves while chunk 1 is asked.
+		{"chunk read", "", fmt.Sprintf("bytes=%d-%d", chunkSize, len(data)-1), "ok"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, _, id, src := seedSwap(t, data)
+			asked := make(chan struct{})
+			var once sync.Once
+			src.set(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Range") != c.held {
+					(&mediaSource{content: data}).ServeHTTP(w, r)
+					return
+				}
+				once.Do(func() { close(asked) })
+				<-r.Context().Done()
+			}))
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				serve(s, linkReq(http.MethodGet, id, "b.mp4", c.rng).WithContext(ctx))
+			}()
+			select {
+			case <-asked:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the source was not asked")
+			}
+			cancel()
+			<-done
+			waitFetches(t, s)
+			if st, _ := s.lastAnswer(id); st != c.want {
+				t.Fatalf("lastAnswer %q, want %q: a viewer who left was kept as the source's refusal", st, c.want)
+			}
+		})
+	}
+}
+
 func TestSweepConfirmations(t *testing.T) {
 	s, _, _ := newTestSeeder(t, nil, nil)
 	now := time.Now()
