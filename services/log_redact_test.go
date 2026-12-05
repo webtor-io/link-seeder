@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The values below are made up; "secret" marks each one so a test can tell
@@ -66,6 +67,9 @@ func TestRedactURL(t *testing.T) {
 		{"a credential after an encoded name inside an encoded URL",
 			"/0a1b%2Fa.mkv%3F%78%3D1%26%2574oken%3Dtok-secret-17&x=1",
 			"/0a1b%2Fa.mkv%3F%78%3D1%26%2574oken%3D<redacted>&x=1"},
+		{"a credential nested in the value of one that is not",
+			"/0a1b/a.mkv?x=1&u=%2Fa%3F%2574oken%3Dtok-secret-18&y=2",
+			"/0a1b/a.mkv?x=1&u=%2Fa%3F%2574oken%3D<redacted>&y=2"},
 		{"names that only look like one",
 			"/tokenizer=abc/a.mkv?mytoken=abc&tokens=x&api-keys=y&%74okens=z",
 			"/tokenizer=abc/a.mkv?mytoken=abc&tokens=x&api-keys=y&%74okens=z"},
@@ -133,3 +137,26 @@ func TestAccessLogKeepsNoCredentials(t *testing.T) {
 // service's route (anacrolix_log.go) and carries no part of a private
 // tracker's key. Up to the fork's webtor-io/torrent#8 that line's urlKey field
 // was the whole announce URL.
+
+// raceSlowdown scales the time bounds below under -race (race_test.go).
+var raceSlowdown time.Duration = 1
+
+// Encoded parameters that are no credential cost one pass, not one each: the
+// access log redacts the request line of every request, and ingress lets one
+// through up to 128 KiB (a1540a2 took 33 s on this input, this 7 ms).
+func TestRedactURLIsLinear(t *testing.T) {
+	for _, c := range []struct {
+		size  int
+		bound time.Duration
+	}{{128 << 10, 100 * time.Millisecond}, {1 << 20, time.Second}} {
+		in := "/0a1b/a.mkv?x=1&u=%2Fa%3F" + strings.Repeat("%78%3D1%26", c.size/10)
+		start := time.Now()
+		got := redactURL(in)
+		if d := time.Since(start); d > c.bound*raceSlowdown {
+			t.Errorf("%d bytes redacted in %v, want under %v", len(in), d, c.bound*raceSlowdown)
+		}
+		if got != in {
+			t.Errorf("%d bytes: nothing to hide, but the line changed", len(in))
+		}
+	}
+}
