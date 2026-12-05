@@ -133,11 +133,6 @@ func TestAccessLogKeepsNoCredentials(t *testing.T) {
 	}
 }
 
-// The torrent library's own line about a failed announce reaches logrus by the
-// service's route (anacrolix_log.go) and carries no part of a private
-// tracker's key. Up to the fork's webtor-io/torrent#8 that line's urlKey field
-// was the whole announce URL.
-
 // raceSlowdown scales the time bounds below under -race (race_test.go).
 var raceSlowdown time.Duration = 1
 
