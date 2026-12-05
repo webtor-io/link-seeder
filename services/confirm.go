@@ -42,9 +42,11 @@ func (s *LinkSeeder) confirm(ctx context.Context, l *link, dir string) string {
 }
 
 // answered keeps what an answer of the source about the version of id says:
-// "" confirms it now; gone, changed and denied hold for the version, so its
-// confirmation is forgotten and its chunks in dir ("": unknown) dropped; any
-// other class may pass, and is neither kept nor acted on.
+// "" confirms it now (the source's liveness, not the content: fpMatched
+// is for that); gone, changed and denied hold for the version, so its
+// confirmation and its matched fp are forgotten and its chunks in dir ("":
+// unknown) dropped; any other class may pass, and is neither kept nor acted
+// on.
 func (s *LinkSeeder) answered(id, dir, class string) {
 	switch class {
 	case "":
@@ -54,6 +56,7 @@ func (s *LinkSeeder) answered(id, dir, class string) {
 	case classGone, classChanged, classDenied:
 		s.mu.Lock()
 		delete(s.confirmed, id)
+		delete(s.fpOK, id)
 		s.mu.Unlock()
 		if dir != "" {
 			s.dropChunks(dir)
@@ -150,4 +153,87 @@ func (s *LinkSeeder) fetchTail(ctx context.Context, src source, from int64) ([]b
 		return nil, "", err
 	}
 	return b, "", nil
+}
+
+// fpCheck is a check of a version's edges in progress: its readers wait for
+// done, then read class.
+type fpCheck struct {
+	done  chan struct{}
+	class string
+}
+
+// fpMatched keeps that the edges of id's version matched its fp.
+func (s *LinkSeeder) fpMatched(id string) {
+	s.mu.Lock()
+	s.fpOK[id] = true
+	s.mu.Unlock()
+}
+
+// fpChecked is "" once l's edges matched its fp on this pod: by chunk 0's
+// download, or by a check of the edges now, one per ID at a time that every
+// caller waits for (until its ctx is done: unreachable). Else the class of
+// the check's refusal; changed when the edges are not l's fp, which is not
+// kept: the next read checks again.
+// ponytail: the check runs before the chunk's request, a round trip more on
+// the first read past chunk 0 of a version on the pod; run both at once if
+// 2.19 shows the wait.
+func (s *LinkSeeder) fpChecked(ctx context.Context, l *link) string {
+	s.mu.Lock()
+	if s.fpOK[l.ID] {
+		s.mu.Unlock()
+		return ""
+	}
+	c := s.fpChecks[l.ID]
+	if c == nil {
+		c = &fpCheck{done: make(chan struct{})}
+		s.fpChecks[l.ID] = c
+		s.mu.Unlock()
+		// Its own deadline: a reader that leaves does not fail the others.
+		cctx, cancel := context.WithTimeout(context.Background(), s.chunkTimeout)
+		c.class = s.checkEdges(cctx, l)
+		cancel()
+		s.mu.Lock()
+		delete(s.fpChecks, l.ID)
+		if c.class == "" {
+			s.fpOK[l.ID] = true
+		}
+		s.mu.Unlock()
+		close(c.done)
+	} else {
+		s.mu.Unlock()
+	}
+	select {
+	case <-c.done:
+		return c.class
+	case <-ctx.Done():
+		return classUnreachable
+	}
+}
+
+// checkEdges reads fp's edges of l from its source, the tail under the
+// head's slot, and is "" when they hash to l's fp, changed when not, else
+// the class of the refusal.
+func (s *LinkSeeder) checkEdges(ctx context.Context, l *link) string {
+	headLen, tailFrom := fpEdges(l.Src.Size)
+	resp, class := s.src.fetch(ctx, "head", l.Src, 0, headLen-1)
+	if class != "" {
+		return class
+	}
+	defer resp.Body.Close()
+	head := make([]byte, headLen)
+	if _, err := io.ReadFull(resp.Body, head); err != nil {
+		return classUnreachable
+	}
+	tail, class, err := s.fetchTail(ctx, l.Src, tailFrom)
+	if class != "" {
+		return class
+	}
+	if err != nil {
+		return classUnreachable
+	}
+	if fp, err := links.ContentFP(l.Src.Size, head, tail); err != nil || fp != l.FP {
+		mt.fpMismatch.Inc()
+		return classChanged
+	}
+	return ""
 }

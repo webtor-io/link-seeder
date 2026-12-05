@@ -145,7 +145,16 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 	defer close(f.finished)
 	defer f.cancel()
 	start := f.n * chunkSize
-	resp, class := f.s.src.fetch(ctx, "chunk", l.Src, start, start+f.size-1)
+	var resp *http.Response
+	class := ""
+	if f.n > 0 {
+		// No chunk of a version whose edges never matched its fp is let
+		// out, nor kept for other readers (S2).
+		class = f.s.fpChecked(ctx, l)
+	}
+	if class == "" {
+		resp, class = f.s.src.fetch(ctx, "chunk", l.Src, start, start+f.size-1)
+	}
 	keep := f.keep
 	var got int64
 	var err error
@@ -159,7 +168,9 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 		}
 		if f.n == 0 {
 			// Ready once fp is checked: no byte of other content goes out.
-			got, class, err = f.checkFP(ctx, l, resp.Body)
+			if got, class, err = f.checkFP(ctx, l, resp.Body); class == "" && err == nil {
+				f.s.fpMatched(l.ID)
+			}
 		} else {
 			// Ready once the first byte is on disk: a disk that fails is
 			// 500 before the 206 goes out, not a cut after it.

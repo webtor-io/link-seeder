@@ -2,6 +2,7 @@ package services
 
 import (
 	"bytes"
+	"fmt"
 	"maps"
 	"net/http"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/webtor-io/torrent-store/links"
 )
 
@@ -397,17 +399,164 @@ func TestRefusalDropsChunks(t *testing.T) {
 	}
 }
 
+// S2: a read that starts past chunk 0 has the version's edges checked before
+// any chunk of it goes out, once per version on the pod: head and tail,
+// 64 KiB each, then the chunk. A later chunk of the same version costs no
+// check.
+func TestSeekFirstChecksEdges(t *testing.T) {
+	quietLog(t)
+	data := fill(12 << 20)
+	s, _, id, src := seedOne(t, data)
+	for _, rng := range []string{"bytes=4194304-5242879", "bytes=8388608-9437183"} {
+		rec := serve(s, linkReq(http.MethodGet, id, "b.mp4", rng))
+		if rec.Code != 206 || rec.Body.Len() != 1<<20 {
+			t.Fatalf("%s: %d %q, %d bytes", rng, rec.Code, rec.Header().Get("X-Link-Error"), rec.Body.Len())
+		}
+	}
+	want := []string{"bytes=0-65535", "bytes=12517376-12582911", "bytes=4194304-8388607", "bytes=8388608-12582911"}
+	if seen := src.seen(); !slices.Equal(seen, want) {
+		t.Fatalf("source saw %q, want %q", seen, want)
+	}
+}
+
+// S2: chunk 0's download checks fp already: a read past it after that costs
+// no check of its own.
+func TestChunkZeroMatchesFP(t *testing.T) {
+	quietLog(t)
+	data := fill(12 << 20)
+	s, _, id, src := seedOne(t, data)
+	for _, rng := range []string{"bytes=0-1048575", "bytes=4194304-5242879"} {
+		if rec := serve(s, linkReq(http.MethodGet, id, "b.mp4", rng)); rec.Code != 206 || rec.Body.Len() != 1<<20 {
+			t.Fatalf("%s: %d %q, %d bytes", rng, rec.Code, rec.Header().Get("X-Link-Error"), rec.Body.Len())
+		}
+	}
+	want := []string{"bytes=0-4194303", "bytes=12517376-12582911", "bytes=4194304-8388607"}
+	if seen := slices.Sorted(slices.Values(src.seen())); !slices.Equal(seen, want) {
+		t.Fatalf("source saw %q, want %q", seen, want)
+	}
+}
+
+// S2: a source that swapped the content under the same validator is caught
+// by the edges before a chunk past 0 is fetched or kept: changed, the
+// version's chunks dropped.
+func TestSeekFirstEdgesSwapped(t *testing.T) {
+	quietLog(t)
+	a := fill(12 << 20)
+	b := bytes.Clone(a)
+	for i := range links.Edge {
+		b[i] ^= 0xff
+	}
+	id, desc := mkMP4(t, a)
+	src := &mediaSource{content: b} // same size, same ETag
+	s, dataDir, _ := newTestSeeder(t, map[string]http.Handler{"files.example.org:80": src}, map[string][]byte{id: desc})
+	before := testutil.ToFloat64(mt.fpMismatch)
+	for _, rng := range []string{"bytes=4194304-", "bytes=4194304-5242879"} {
+		rec := serve(s, linkReq(http.MethodGet, id, "b.mp4", rng))
+		if rec.Code != 404 || rec.Header().Get("X-Link-Error") != "changed" {
+			t.Fatalf("%s: %d %q, want 404 changed", rng, rec.Code, rec.Header().Get("X-Link-Error"))
+		}
+	}
+	waitFetches(t, s)
+	if files := linkFiles(t, dataDir); len(files) != 0 {
+		t.Fatalf("files %q", files)
+	}
+	for _, r := range src.seen() {
+		if r != "bytes=0-65535" && r != "bytes=12517376-12582911" {
+			t.Fatalf("source saw %q: a chunk asked before the edges matched", src.seen())
+		}
+	}
+	if got := testutil.ToFloat64(mt.fpMismatch) - before; got != 2 {
+		t.Fatalf("fp mismatches %v, want 2: a failed check is not kept", got)
+	}
+}
+
+// S2: an exact read answers for the source's liveness, not for the
+// content: a read past chunk 0 after it still checks the edges.
+func TestExactLeavesEdgesUnchecked(t *testing.T) {
+	quietLog(t)
+	data := fill(12 << 20)
+	s, _, id, src := seedOne(t, data)
+	if rec := serve(s, linkReq(http.MethodGet, id, "b.mp4", "bytes=0-9")); rec.Code != 206 || rec.Body.Len() != 10 {
+		t.Fatalf("exact: %d, %d bytes", rec.Code, rec.Body.Len())
+	}
+	if rec := serve(s, linkReq(http.MethodGet, id, "b.mp4", "bytes=4194304-5242879")); rec.Code != 206 || rec.Body.Len() != 1<<20 {
+		t.Fatalf("chunk 1: %d, %d bytes", rec.Code, rec.Body.Len())
+	}
+	want := []string{"bytes=0-9", "bytes=0-65535", "bytes=12517376-12582911", "bytes=4194304-8388607"}
+	if seen := src.seen(); !slices.Equal(seen, want) {
+		t.Fatalf("source saw %q, want %q", seen, want)
+	}
+}
+
+// Readers of several chunks of an unchecked version share one check.
+func TestEdgesCheckedOnce(t *testing.T) {
+	quietLog(t)
+	data := fill(16 << 20)
+	s, _, id, src := seedOne(t, data)
+	var wg sync.WaitGroup
+	for k := 1; k <= 3; k++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rng := fmt.Sprintf("bytes=%d-%d", k*chunkSize, k*chunkSize+(1<<20)-1)
+			if rec := serve(s, linkReq(http.MethodGet, id, "b.mp4", rng)); rec.Code != 206 {
+				t.Errorf("%s: %d %q", rng, rec.Code, rec.Header().Get("X-Link-Error"))
+			}
+		}()
+	}
+	wg.Wait()
+	heads := 0
+	for _, r := range src.seen() {
+		if r == "bytes=0-65535" {
+			heads++
+		}
+	}
+	if heads != 1 {
+		t.Fatalf("source saw %q: %d edge checks, want 1", src.seen(), heads)
+	}
+}
+
 func TestSweepConfirmations(t *testing.T) {
 	s, _, _ := newTestSeeder(t, nil, nil)
 	now := time.Now()
 	s.confirmed["old"] = now.Add(-confirmEvery - time.Second)
 	s.confirmed["young"] = now.Add(-10 * time.Second)
+	s.fpOK["old"], s.fpOK["young"] = true, true
 	s.sweep(now)
 	if _, ok := s.confirmed["old"]; ok {
 		t.Error("a confirmation older than confirmEvery was kept")
 	}
 	if _, ok := s.confirmed["young"]; !ok {
 		t.Error("a confirmation of 10 s was swept")
+	}
+	if !maps.Equal(s.fpOK, map[string]bool{"young": true}) {
+		t.Errorf("matched fps %v, want young's alone", s.fpOK)
+	}
+}
+
+// S2: a "changed" forgets the matched fp: once chunk 0, fetched again, finds
+// the content swapped under the same validator, a read past chunk 0 has the
+// edges checked again and is refused.
+func TestChangedForgetsFP(t *testing.T) {
+	quietLog(t)
+	a := fill(12 << 20)
+	b := bytes.Clone(a)
+	for i := range links.Edge {
+		b[i] ^= 0xff
+	}
+	s, dataDir, id, src := seedSwap(t, a)
+	if rec := serve(s, linkReq(http.MethodGet, id, "b.mp4", "bytes=0-1048575")); rec.Code != 206 {
+		t.Fatalf("chunk 0: %d %q", rec.Code, rec.Header().Get("X-Link-Error"))
+	}
+	waitFetches(t, s)
+	src.set(&mediaSource{content: b}) // same size, same ETag
+	if err := os.Remove(filepath.Join(linkDir(t, dataDir, id), "link", vk8(t, s, id)+".0")); err != nil {
+		t.Fatal(err)
+	}
+	for _, rng := range []string{"bytes=0-1048575", "bytes=4194304-5242879"} {
+		if rec := serve(s, linkReq(http.MethodGet, id, "b.mp4", rng)); rec.Code != 404 || rec.Header().Get("X-Link-Error") != "changed" {
+			t.Fatalf("%s: %d %q, want 404 changed", rng, rec.Code, rec.Header().Get("X-Link-Error"))
+		}
 	}
 }
 

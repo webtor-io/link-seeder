@@ -693,6 +693,7 @@ func TestChunkDeadline(t *testing.T) {
 	s.chunkTimeout = 200 * time.Millisecond
 	s.stallTimeout = 0
 	s.src.slots = newSlots(1, 1) // a slot left held refuses the next read
+	s.fpMatched(ids["drip"])     // chunk 1's own deadline, not that of the check of the edges
 	for _, c := range []struct {
 		name, src, rng string
 		code           int

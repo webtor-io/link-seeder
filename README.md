@@ -74,8 +74,15 @@ the dir and every chunk download.
 - fp is checked when chunk 0 is fetched: chunk 0 is not let out until its
   edges (64 KiB each end; the tail beyond the chunk by a request of its own,
   a file of one chunk whole) hash to the descriptor's `fp`, else `404
-  changed`. A read that starts later in the file, and chunk 0 read from
-  disk, are not checked again.
+  changed`. A download of any later chunk waits until the version's edges
+  matched on the pod (per ID, in memory): by chunk 0's download, or by a
+  check of its own before the chunk's request (head and tail, 64 KiB each,
+  one per ID at a time, the others wait for it). A mismatch is `404
+  changed` and drops the ID's chunks on the node; `gone`, `changed` or
+  `denied` forget the match, and so does the sweep once the ID's last
+  confirmation is 60 s old. An exact read confirms the source, not the
+  content: it matches nothing. Chunks read from disk are not checked again:
+  they were written after the match.
 - Not written: reads with `X-Role: vault`, descriptors with `no-store`,
   answers of the source with `Cache-Control: no-store` or `private` (that
   chunk), the cache switched `off` (then not read either), and chunks past
@@ -90,10 +97,11 @@ the dir and every chunk download.
 
 - Requests to sources: at most 64 open on a pod, at most 16 of them to one
   site (eTLD+1 of the hop, compared as `LINK_DENY_HOSTS` compares hosts).
-  Chunk downloads, exact reads and the 60 s check all take a slot before
-  the request and hold it until the body is closed; a redirect onto another
-  site trades it for one of that site. fp's tail takes none: it runs under
-  the slot of its chunk 0, which waits for it. No slot free: `424
+  Chunk downloads, exact reads, the 60 s check and the edge check's head
+  all take a slot before the request and hold it until the body is closed;
+  a redirect onto another site trades it for one of that site. fp's tail
+  takes none: it runs under the slot of its chunk 0, or of the check's
+  head, which waits for it. No slot free: `424
   busy` before the first byte, a cut mid-stream. Nothing waits for a slot.
 - A chunk download or an exact read lasts at most 30 s from its start:
   until the source's answer passed its checks that is `424 unreachable`,
@@ -107,7 +115,7 @@ the dir and every chunk download.
   of its key, at most 100 000 on a pod (a new one past it drops the one
   that moved longest ago). A new chunk download or exact read counts its
   length when it starts; joining a running download, a read from disk,
-  fp's tail and the check count nothing. A download that does not complete
+  fp's edges and the check count nothing. A download that does not complete
   (refused before its answer passed its checks, by the source or by chunk
   0's fp; cut; cancelled because its client left) counts only the bytes
   that came. Over the budget: `424 busy`, or a cut mid-stream (one Info
@@ -178,7 +186,7 @@ All `link_seeder_*` series with known labels start at 0:
 `requests_total{outcome}` (the class of a refusal as `X-Link-Error` names it,
 else `ok`, `not_found`, `overloaded`, `method`, `error` for a failure of the
 pod's disk), `upstream_requests_total{kind,outcome}` (`chunk`, `exact`,
-`check`, `tail`), `bytes_total{dir,from,viewer}` (`viewer` is `self` when the
+`check`, `head`, `tail`), `bytes_total{dir,from,viewer}` (`viewer` is `self` when the
 session is the one that fetched the chunk, `unknown` when the pod's memory
 no longer holds who did), `upstream_ttfb_seconds`, `inflight`,
 `cache_chunks_total{op}`, `fp_mismatch_total`, `cache_bytes{shard,kind}`

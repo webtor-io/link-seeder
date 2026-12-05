@@ -65,7 +65,8 @@ func (s *LinkSeeder) scanCache(now time.Time) {
 // shard dirs, any other DATA_DIR is the one dir. Torrent and upload dirs are
 // not links' and are left alone.
 // The confirmations older than confirmEvery go too: they would be asked
-// again anyway; and the session budgets that have not moved for an hour.
+// again anyway, and the matched fps of the IDs left unconfirmed; and the
+// session budgets that have not moved for an hour.
 func (s *LinkSeeder) sweep(now time.Time) {
 	tmps, _ := filepath.Glob(filepath.Join(s.tom.p, links.Prefix+"*", "link", ".tmp-*"))
 	for _, p := range tmps {
@@ -85,6 +86,13 @@ func (s *LinkSeeder) sweep(now time.Time) {
 	for id, at := range s.confirmed {
 		if now.Sub(at) >= confirmEvery {
 			delete(s.confirmed, id)
+		}
+	}
+	// A matched fp goes with its ID's confirmation: the map stays as small,
+	// and an ID read again later has its edges checked again.
+	for id := range s.fpOK {
+		if _, ok := s.confirmed[id]; !ok {
+			delete(s.fpOK, id)
 		}
 	}
 }
