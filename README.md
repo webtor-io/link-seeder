@@ -71,8 +71,9 @@ the dir and every chunk download.
   a strong `ETag`). `gone`, `changed` or `denied` (from the check, a chunk
   download or an exact read) removes the ID's chunks on the node; any other
   refusal (`unreachable`, `busy`, `off`, …) is answered and nothing is read
-  from disk, nothing removed; remembered (its class and time, 60 s) only
-  for the status stream.
+  from disk, nothing removed; remembered (its class and time) only for the
+  status stream, until the first sweep after it is 60 s old (sweeps run
+  every 10 min).
 - fp is checked when chunk 0 is fetched: chunk 0 is not let out until its
   edges (64 KiB each end; the tail beyond the chunk by a request of its own,
   a file of one chunk whole) hash to the descriptor's `fp`, else `404
@@ -154,6 +155,9 @@ and `3` only in the one frame sent when the pod stops.
 - While a stream of the ID is open, the source is checked at most once a
   minute per ID on the pod, any answer of a read counting. With no slot of
   the pod or site free the check is skipped and the last state stays.
+- A refusal of the source is kept until the first sweep after it is 60 s old
+  (sweeps every 10 min), so a stream opened later shows it with its old
+  `checked_at` until its own check answers.
 - The stream takes no `enter()` slot or session budget and does not touch
   `.touch`, `.lock` or the ID's dir. Rate and state are the pod's memory;
   `completed` is the node's shared disk.
