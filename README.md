@@ -106,7 +106,8 @@ the dir and every chunk download.
   fp's tail and the check count nothing. A download that does not complete
   (refused before its answer passed its checks, by the source or by chunk
   0's fp; cut; cancelled because its client left) counts only the bytes
-  that came. Over the budget: `424 busy`, or a cut mid-stream. A budget
+  that came. Over the budget: `424 busy`, or a cut mid-stream (one Info
+  line by ID and chunk, counted `requests_total{outcome="busy"}`). A budget
   whose last take that passed, refund or send is an hour old goes with the
   10-minute sweep: a refused take is no move.
 - No readahead: a chunk is asked for only when a reader reaches it. Chunks

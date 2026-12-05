@@ -37,6 +37,8 @@ type linkReader struct {
 	// set by ServeHTTP before close. A download of the last chunk then
 	// finishes into the cache.
 	read bool
+	// busy: a read was cut mid-stream for want of a budget or a slot.
+	busy bool
 }
 
 func newLinkReader(ctx context.Context, s *LinkSeeder, l *link, r *http.Request) *linkReader {
@@ -190,6 +192,12 @@ func (lr *linkReader) Read(p []byte) (int, error) {
 			return 0, err
 		}
 		if class != "" {
+			if class == classBusy {
+				// The status went out: this line and the busy count are
+				// what tells a cut session apart from a cut source.
+				log.WithFields(log.Fields{"id": lr.l.ID, "chunk": k, "class": class}).Info("cut a link read mid-stream")
+				lr.busy = true
+			}
 			return 0, errChunkRefused
 		}
 	}

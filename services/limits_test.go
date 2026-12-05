@@ -17,6 +17,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 // period is the content pattern i % 251 over a little more than 64 KiB.
@@ -824,5 +828,42 @@ func TestTailUsesChunkSlot(t *testing.T) {
 		if rec.Code != 206 || rec.Body.Len() != chunkSize {
 			t.Errorf("read %d: %d %q, %d bytes; want 206", i+1, rec.Code, rec.Header().Get("X-Link-Error"), rec.Body.Len())
 		}
+	}
+}
+
+// A budget spent mid-stream cuts the answer with one Info line, without the
+// address or the session, and counts it busy, not ok.
+func TestBudgetCutLogged(t *testing.T) {
+	quietLog(t)
+	hook := logtest.NewGlobal()
+	defer hook.Reset()
+	const size, session = 2 * chunkSize, "session-7f3a"
+	id, desc := mkGen(t, srcURL, size)
+	s, _, _ := newTestSeeder(t, map[string]http.Handler{"files.example.org:80": &genSource{size: size}}, map[string][]byte{id: desc})
+	now := time.Now()
+	s.budgets.now = func() time.Time { return now }
+	s.budgets.take(session, 10<<20) // chunk 0 fits the slack, chunk 1 does not
+	before := series(t, prometheus.DefaultGatherer)
+	r := linkReq(http.MethodGet, id, "b.mp4", fmt.Sprintf("bytes=%d-", chunkSize-1000))
+	r.Header.Set("X-Session-ID", session)
+	if rec := serve(s, r); rec.Code != 206 || rec.Body.Len() != 1000 {
+		t.Fatalf("%d, %d bytes; want 206 cut after chunk 0's 1000", rec.Code, rec.Body.Len())
+	}
+	d := delta(t, before)
+	if d["link_seeder_requests_total{outcome=busy}"] != 1 || d["link_seeder_requests_total{outcome=ok}"] != 0 {
+		t.Fatalf("requests_total moved %v, want busy +1", d)
+	}
+	var lines []string
+	for _, e := range hook.AllEntries() {
+		line := e.Message + fmt.Sprint(e.Data)
+		if strings.Contains(line, session) || strings.Contains(line, "files.example.org") || strings.Contains(line, "/a/b.mp4") {
+			t.Errorf("log line carries the session or the address: %s", line)
+		}
+		if e.Level == logrus.InfoLevel {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) != 1 || !strings.Contains(lines[0], "busy") {
+		t.Fatalf("Info lines %q, want one of busy", lines)
 	}
 }
