@@ -650,6 +650,27 @@ func TestStatsPingAndCap(t *testing.T) {
 	}
 }
 
+func TestStatsCloseStats(t *testing.T) {
+	quietLog(t)
+	s, _, id, _ := seedOne(t, fill(1000))
+	s.statsTick = time.Hour // the end does not wait for a tick
+	_, ch := openStats(t, s, id)
+	nextFrame(t, ch)
+	s.CloseStats()
+	if f := nextFrame(t, ch); f != (statFrame{Status: 3}) {
+		t.Fatalf("%+v, want status 3 alone", f)
+	}
+	select {
+	case ev, open := <-ch:
+		if open {
+			t.Fatalf("%+v after status 3", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the stream did not end after status 3")
+	}
+	s.CloseStats()
+}
+
 // Review Focus 4.
 func TestStatsLeavesReadsAlone(t *testing.T) {
 	quietLog(t)

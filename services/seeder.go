@@ -59,6 +59,8 @@ type LinkSeeder struct {
 	chunkTimeout time.Duration
 	statsTick    time.Duration // how often a stats stream looks for a new frame
 	stop         chan struct{} // closed by Close: Serve's sweeps end
+	statsDone    chan struct{} // closed by CloseStats: the stats streams end
+	statsOnce    sync.Once
 	now          func() time.Time
 	budgets      budgets
 	hot          *hotBytes
@@ -94,6 +96,7 @@ func NewLinkSeeder(c *cli.Context, tom *TouchMap, lsm *LinkStoreMap, src *source
 		chunkTimeout: chunkTimeout,
 		statsTick:    time.Second,
 		stop:         make(chan struct{}),
+		statsDone:    make(chan struct{}),
 		now:          time.Now,
 		inflight:     map[string]int{},
 		fetches:      map[string]*chunkFetch{},

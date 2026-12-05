@@ -263,8 +263,9 @@ func writeFrame(w io.Writer, f statFrame) error {
 
 // serveStats answers ?stats of id: 200 and an SSE stream of its frame, at
 // once and then on a change (checked every statsTick), a ping every
-// statsPing, until the client leaves or statsMax. A refusal is a frame too,
-// never a 404: web-ui reads a 404 as cached whole.
+// statsPing, until the client leaves, statsMax, or CloseStats (a last frame
+// of status 3). A refusal is a frame too, never a 404: web-ui reads a 404 as
+// cached whole.
 func (s *LinkSeeder) serveStats(w http.ResponseWriter, r *http.Request, id string) {
 	flush := func() {}
 	if f, ok := unwrapWriter(w).(http.Flusher); ok {
@@ -303,7 +304,20 @@ func (s *LinkSeeder) serveStats(w http.ResponseWriter, r *http.Request, id strin
 		select {
 		case <-r.Context().Done():
 			return
+		case <-s.statsDone:
+			if writeFrame(w, statFrame{Status: 3}) == nil {
+				flush()
+			}
+			return
 		case <-tick.C:
 		}
 	}
+}
+
+// CloseStats ends every stats stream with a frame of status 3, the
+// seeder's TERMINATED: web-ui skips it and reopens on another pod. It is
+// called before the web server drains (Web.Close), or the streams would
+// hold the drain for WEB_SHUTDOWN_TIMEOUT. Safe to call twice.
+func (s *LinkSeeder) CloseStats() {
+	s.statsOnce.Do(func() { close(s.statsDone) })
 }
