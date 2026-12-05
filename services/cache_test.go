@@ -488,3 +488,105 @@ func TestSweepTmp(t *testing.T) {
 		}
 	})
 }
+
+// waitFetches waits until no chunk download runs on s.
+func waitFetches(t *testing.T, s *LinkSeeder) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		s.mu.Lock()
+		n := len(s.fetches)
+		s.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d chunk downloads still run", n)
+		}
+	}
+}
+
+// A closed range read to its end inside chunk 1 leaves the chunk's download
+// running: it is kept, and the next viewer of the range costs the source
+// nothing.
+func TestFinishedRangeKeepsDownload(t *testing.T) {
+	quietLog(t)
+	data := fill(12 << 20)
+	s, dataDir, id, src := seedOne(t, data)
+	const from, to = chunkSize, chunkSize + 1<<20 - 1
+	for _, session := range []string{"A", "B"} {
+		r := linkReq(http.MethodGet, id, "b.mp4", fmt.Sprintf("bytes=%d-%d", from, to))
+		r.Header.Set("X-Session-ID", session)
+		if rec := serve(s, r); rec.Code != 206 || !bytes.Equal(rec.Body.Bytes(), data[from:to+1]) {
+			t.Fatalf("viewer %s: %d, %d bytes", session, rec.Code, rec.Body.Len())
+		}
+	}
+	waitFetches(t, s)
+	if seen := chunkRanges(src.seen()); !slices.Equal(seen, []string{"bytes=4194304-8388607"}) {
+		t.Fatalf("source saw chunks %q, want chunk 1 once", seen)
+	}
+	v := vk8(t, s, id)
+	if got := chunkSizes(t, linkDir(t, dataDir, id)); !maps.Equal(got, map[string]int64{v + ".1": chunkSize}) {
+		t.Fatalf("chunks %v, want chunk 1", got)
+	}
+}
+
+// The response whose range is read returns at once, though its chunk's
+// download runs on; the download holds the dir's .lock of its own, so the
+// cleaner takes the dir only once it is over.
+func TestFinishedRangeDownloadHoldsDir(t *testing.T) {
+	quietLog(t)
+	data := fill(12 << 20)
+	id, desc := mkMP4(t, data)
+	gate := make(chan struct{})
+	full := &mediaSource{content: data}
+	src := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "bytes=4194304-8388607" {
+			full.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("ETag", srcETag)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 4194304-8388607/%d", len(data)))
+		w.Header().Set("Content-Length", strconv.Itoa(chunkSize))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(data[chunkSize : chunkSize+1<<20])
+		w.(http.Flusher).Flush()
+		select {
+		case <-gate:
+			_, _ = w.Write(data[chunkSize+1<<20 : 2*chunkSize])
+		case <-r.Context().Done():
+		}
+	})
+	s, dataDir, _ := newTestSeeder(t, map[string]http.Handler{"files.example.org:80": src}, map[string][]byte{id: desc})
+	defer func() {
+		select {
+		case <-gate:
+		default:
+			close(gate)
+		}
+	}()
+	res := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		res <- serve(s, linkReq(http.MethodGet, id, "b.mp4", fmt.Sprintf("bytes=%d-%d", chunkSize, chunkSize+512<<10-1)))
+	}()
+	select {
+	case rec := <-res:
+		if rec.Code != 206 || !bytes.Equal(rec.Body.Bytes(), data[chunkSize:chunkSize+512<<10]) {
+			t.Fatalf("%d, %d bytes", rec.Code, rec.Body.Len())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the response waited for its chunk's download")
+	}
+	dir := linkDir(t, dataDir, id)
+	if cleanerDrop(t, dir) {
+		t.Fatal("the cleaner dropped the dir of a running download")
+	}
+	close(gate)
+	waitFetches(t, s)
+	v := vk8(t, s, id)
+	if got := chunkSizes(t, dir); !maps.Equal(got, map[string]int64{v + ".1": chunkSize}) {
+		t.Fatalf("chunks %v, want chunk 1", got)
+	}
+	if !cleanerDrop(t, dir) {
+		t.Fatal("the cleaner could not drop the dir after the download")
+	}
+}

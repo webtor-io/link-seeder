@@ -183,6 +183,7 @@ func (s *LinkSeeder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	tw.budgets, tw.session = &s.budgets, sessionKey(r, id)
 	go watchStall(ctx, func() { cancel(); abortWrite(r) }, tw.LastWrite, s.stallTimeout, log.WithField("id", id))
 	serveWithValidators(tw, r, l.Name, time.Unix(0, 0), etag, lr)
+	lr.read = ctx.Err() == nil && lr.pos > end
 	mt.requests.WithLabelValues("ok").Inc()
 }
 

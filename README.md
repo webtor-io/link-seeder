@@ -44,14 +44,18 @@ the `Range`. A cut mid-body drops the connection: THP resumes with
 
 `<dir>` is the ID's dir on its shard, as the seeder's (`GetDir`), under the
 same cleaner: `.touch` before the dir, `.lock` held shared by every read of
-the dir.
+the dir and every chunk download.
 
 - A complete chunk download is renamed into `<dir>/link/<vk[:8]>.<n>` and
   read from there by later viewers, each through its own descriptor (a dir
   the cleaner removes under a reader is read on to the end). An exact range
   inside a chunk on disk is read from it too.
 - A download runs on its own context: a viewer who leaves does not cut the
-  others; the last one to leave cancels it.
+  others. The last one to leave cancels it if its client left before its
+  range was read; one whose range was read leaves it to finish (within its
+  30 s) into the cache, joinable until then. The download holds `.lock` of
+  its own until its temp file is renamed or removed, so the response does
+  not wait for it.
 - A chunk is written only after the source's `206` passed every check; a
   chunk on disk of the wrong size (the last is shorter) is removed and
   fetched again, and so is one older than 24 h, or than the descriptor's

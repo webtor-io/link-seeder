@@ -33,6 +33,10 @@ type linkReader struct {
 	dir       string
 	lock      *os.File // dir's .lock, shared: the cleaner leaves the dir alone
 	cur       *chunkFetch
+	// read: the response read its range to the end with its client there;
+	// set by ServeHTTP before close. A download of the last chunk then
+	// finishes into the cache.
+	read bool
 }
 
 func newLinkReader(ctx context.Context, s *LinkSeeder, l *link, r *http.Request) *linkReader {
@@ -140,7 +144,7 @@ func (lr *linkReader) fromDisk(k int64) (onDisk bool, class string) {
 // download. Only the chunk the position is in is taken: none ahead.
 func (lr *linkReader) joinChunk(k int64) (class string, err error) {
 	if lr.cur != nil {
-		lr.cur.leave()
+		lr.cur.leave(true) // read through: Read moves on at its end
 		lr.cur = nil
 	}
 	if err := lr.prepare(); err != nil {
@@ -154,7 +158,7 @@ func (lr *linkReader) joinChunk(k int64) (class string, err error) {
 		lr.cur = diskChunk(lr.s, f, lr.l.ID+"."+strconv.FormatInt(k, 10), k, chunkLen(lr.l.Src.Size, k))
 		return "", nil
 	}
-	f, err := lr.s.join(lr.l, lr.r, lr.dir, k)
+	f, err := lr.s.join(lr.l, lr.r, lr.dir, lr.lock, k)
 	if errors.Is(err, errBudget) {
 		return classBusy, nil
 	}
@@ -214,15 +218,16 @@ func (lr *linkReader) Seek(offset int64, whence int) (int64, error) {
 	return offset, nil
 }
 
-// close ends the reads: the last reader of a chunk waits for its temp file
-// to be renamed or removed before .lock is let go.
+// close ends the reads: the last reader of a chunk whose client left waits
+// for its temp file to be removed; a download that goes on holds .lock of
+// its own.
 func (lr *linkReader) close() {
 	if lr.exact != nil {
 		_ = lr.exact.Close()
 		lr.exactEnds()
 	}
 	if lr.cur != nil {
-		lr.cur.leave()
+		lr.cur.leave(lr.read)
 	}
 	if lr.lock != nil {
 		_ = lr.lock.Close()

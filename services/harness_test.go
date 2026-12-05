@@ -103,6 +103,13 @@ func (m *mediaSource) seen() []string {
 func newTestSeeder(t *testing.T, routes map[string]http.Handler, descs map[string][]byte) (s *LinkSeeder, dataDir string, pulls *atomic.Int64) {
 	t.Helper()
 	dataDir = t.TempDir()
+	// After the sources are closed, before dataDir goes: a download that
+	// outlived its readers is over.
+	t.Cleanup(func() {
+		if s != nil {
+			waitFetches(t, s)
+		}
+	})
 	addrs := map[string]string{}
 	for host, h := range routes {
 		srv := httptest.NewServer(h)
