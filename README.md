@@ -143,7 +143,7 @@ the dir and every chunk download.
 | source temporarily failed: timeout, 5xx, 429 | `424`, `unreachable` / `busy` |
 | no source slot on the pod or for the site, session budget spent | `424`, `busy` |
 | this pod's disk failed (a chunk's temp file not made or not written; chunk 0's fp head and every other chunk's first byte are on disk before the status) | `500`, one Error line |
-| cut mid-body (also: 30 s per chunk, no slot or budget for the next chunk, a verdict refused at the next chunk) | connection drop (THP resumes with `Range` and requires `206`) |
+| cut mid-body (also: 30 s per chunk, no slot or budget for the next chunk, a verdict refused at the next chunk) | connection drop (THP resumes with `Range` and requires `206`); a cut before a chunk (busy, verdict, source refusal) logs one Info line by ID, chunk and class and counts `requests_total` by that class, not `ok` |
 
 All but `building` (Э5) are answered now.
 

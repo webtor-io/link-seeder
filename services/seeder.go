@@ -188,8 +188,8 @@ func (s *LinkSeeder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	go watchStall(ctx, func() { cancel(); abortWrite(r) }, tw.LastWrite, s.stallTimeout, log.WithField("id", id))
 	serveWithValidators(tw, r, l.Name, time.Unix(0, 0), etag, lr)
 	lr.read = ctx.Err() == nil && lr.pos > end
-	if lr.busy {
-		mt.requests.WithLabelValues(classBusy).Inc()
+	if lr.cut != "" {
+		mt.requests.WithLabelValues(lr.cut).Inc()
 	} else {
 		mt.requests.WithLabelValues("ok").Inc()
 	}

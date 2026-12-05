@@ -2,13 +2,18 @@ package services
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -101,18 +106,20 @@ func (w *banAfter) Write(p []byte) (int, error) {
 // A ban reaches a response already open (W2-21): an open bytes=0- read of a
 // file of 3 chunks, banned once chunk 0 is sent, ends there, whether the
 // chunks come from the source or from disk; so does one whose record is
-// deleted.
+// deleted. The cut logs one Info line, without the address or the session,
+// and counts its class, not ok.
 func TestBanCutsOpenRead(t *testing.T) {
 	quietLog(t)
 	data := fill(3 * chunkSize)
 	for _, c := range []struct {
-		name string
-		warm bool
-		err  error
+		name  string
+		warm  bool
+		err   error
+		class string
 	}{
-		{"from the source", false, status.Error(codes.PermissionDenied, "banned")},
-		{"from disk", true, status.Error(codes.PermissionDenied, "banned")},
-		{"record deleted", false, status.Error(codes.NotFound, "no link")},
+		{"from the source", false, status.Error(codes.PermissionDenied, "banned"), classBlocked},
+		{"from disk", true, status.Error(codes.PermissionDenied, "banned"), classBlocked},
+		{"record deleted", false, status.Error(codes.NotFound, "no link"), classRefused},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, _, id, _ := seedOne(t, data)
@@ -128,13 +135,35 @@ func TestBanCutsOpenRead(t *testing.T) {
 			if c.warm {
 				readAll(t, s, id, data)
 			}
+			const session = "session-7f3a"
+			hook := logtest.NewGlobal()
+			defer hook.Reset()
+			before := series(t, prometheus.DefaultGatherer)
 			w := &banAfter{ResponseRecorder: httptest.NewRecorder(), n: chunkSize, banned: &banned, ttl: 80 * time.Millisecond}
 			r := linkReq(http.MethodGet, id, "b.mp4", "bytes=0-")
+			r.Header.Set("X-Session-ID", session)
 			ctx, cancel := context.WithCancel(r.Context())
 			defer cancel()
 			s.ServeHTTP(w, r.WithContext(ctx))
 			if w.Code != 206 || w.Body.Len() != chunkSize {
 				t.Fatalf("%d, %d bytes sent, want 206 cut after chunk 0 (%d of %d)", w.Code, w.Body.Len(), chunkSize, len(data))
+			}
+			d := delta(t, before)
+			if d["link_seeder_requests_total{outcome="+c.class+"}"] != 1 || d["link_seeder_requests_total{outcome=ok}"] != 0 {
+				t.Errorf("requests_total moved %v, want %s +1", d, c.class)
+			}
+			var lines []string
+			for _, e := range hook.AllEntries() {
+				line := e.Message + fmt.Sprint(e.Data)
+				if strings.Contains(line, session) || strings.Contains(line, "files.example.org") || strings.Contains(line, "/a/b.mp4") {
+					t.Errorf("log line carries the session or the address: %s", line)
+				}
+				if e.Level == logrus.InfoLevel {
+					lines = append(lines, line)
+				}
+			}
+			if len(lines) != 1 || !strings.Contains(lines[0], "class:"+c.class) {
+				t.Errorf("Info lines %q, want one of %s", lines, c.class)
 			}
 		})
 	}
