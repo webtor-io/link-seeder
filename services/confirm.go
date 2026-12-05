@@ -33,7 +33,7 @@ func (s *LinkSeeder) confirm(ctx context.Context, l *link, dir string) string {
 	}
 	// ponytail: reads of an ID that go stale together each ask the source;
 	// a per-ID singleflight if 2.19 shows more than one check a minute.
-	resp, class := s.src.fetch(ctx, l.Src, 0, 0)
+	resp, class := s.src.fetch(ctx, "check", l.Src, 0, 0)
 	if class == "" {
 		_ = resp.Body.Close()
 	}
@@ -66,8 +66,8 @@ func (s *LinkSeeder) answered(id, dir, class string) {
 func (s *LinkSeeder) dropChunks(dir string) {
 	ents, _ := os.ReadDir(filepath.Join(dir, "link"))
 	for _, e := range ents {
-		if !strings.HasPrefix(e.Name(), ".tmp-") {
-			_ = os.Remove(filepath.Join(dir, "link", e.Name()))
+		if !strings.HasPrefix(e.Name(), ".tmp-") && os.Remove(filepath.Join(dir, "link", e.Name())) == nil {
+			mt.chunks.WithLabelValues("drop").Inc()
 		}
 	}
 }
@@ -132,6 +132,7 @@ func (f *chunkFetch) checkFP(ctx context.Context, l *link, body io.Reader) (got 
 		}
 	}
 	if fp, err := links.ContentFP(size, head, tail); err != nil || fp != l.FP {
+		mt.fpMismatch.Inc()
 		return got, classChanged, nil
 	}
 	return got, "", nil
@@ -139,7 +140,7 @@ func (f *chunkFetch) checkFP(ctx context.Context, l *link, body io.Reader) (got 
 
 // fetchTail reads bytes [from, src.Size) of src: fp's tail beyond chunk 0.
 func (s *LinkSeeder) fetchTail(ctx context.Context, src source, from int64) ([]byte, string, error) {
-	resp, class := s.src.fetch(ctx, src, from, src.Size-1)
+	resp, class := s.src.fetch(ctx, "tail", src, from, src.Size-1)
 	if class != "" {
 		return nil, class, nil
 	}

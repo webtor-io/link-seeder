@@ -60,11 +60,13 @@ type LinkSeeder struct {
 	stop         chan struct{} // closed by Close: Serve's sweeps end
 	now          func() time.Time
 	budgets      budgets
+	hot          *hotBytes
 
 	mu        sync.Mutex
 	inflight  map[string]int         // answers in progress by ID
 	fetches   map[string]*chunkFetch // chunk downloads by ID.number
 	confirmed map[string]time.Time   // by ID: when the source last confirmed the version
+	writers   map[string]writer      // by ID.number: the session that fetched the chunk
 }
 
 func NewLinkSeeder(c *cli.Context, tom *TouchMap, lsm *LinkStoreMap, src *sourceClient, cache *cacheSwitch) (*LinkSeeder, error) {
@@ -86,6 +88,8 @@ func NewLinkSeeder(c *cli.Context, tom *TouchMap, lsm *LinkStoreMap, src *source
 		inflight:     map[string]int{},
 		fetches:      map[string]*chunkFetch{},
 		confirmed:    map[string]time.Time{},
+		writers:      map[string]writer{},
+		hot:          newHotBytes(mt.hotBytes),
 	}, nil
 }
 
@@ -105,6 +109,7 @@ func (s *LinkSeeder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	switch {
 	case q.Has("stats"), q.Has("done"):
+		mt.requests.WithLabelValues("not_found").Inc()
 		http.NotFound(w, r)
 		return
 	case q.Has("warmup"):
@@ -113,6 +118,7 @@ func (s *LinkSeeder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		mt.requests.WithLabelValues("method").Inc()
 		w.Header().Set("Allow", "GET, HEAD")
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 		return
@@ -126,6 +132,7 @@ func (s *LinkSeeder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// THP sends the decoded path (torrent-web-seeder 8715643
 	// server/services/web_seeder.go:855-861).
 	if p := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/"), id+"/"); p != l.Name {
+		mt.requests.WithLabelValues("not_found").Inc()
 		http.NotFound(w, r)
 		return
 	}
@@ -176,6 +183,7 @@ func (s *LinkSeeder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	tw.budgets, tw.session = &s.budgets, sessionKey(r)
 	go watchStall(ctx, func() { cancel(); abortWrite(r) }, tw.LastWrite, s.stallTimeout, log.WithField("id", id))
 	serveWithValidators(tw, r, l.Name, time.Unix(0, 0), etag, lr)
+	mt.requests.WithLabelValues("ok").Inc()
 }
 
 // enter counts an answer of id in; false: busyPerID are in progress.
@@ -186,12 +194,14 @@ func (s *LinkSeeder) enter(id string) bool {
 		return false
 	}
 	s.inflight[id]++
+	mt.inflight.Inc()
 	return true
 }
 
 func (s *LinkSeeder) exit(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	mt.inflight.Dec()
 	if s.inflight[id]--; s.inflight[id] == 0 {
 		delete(s.inflight, id)
 	}
@@ -205,6 +215,7 @@ func (s *LinkSeeder) refuse(w http.ResponseWriter, id string, status int, class 
 		e = e.WithError(err)
 	}
 	e.Info("refused a link read")
+	mt.requests.WithLabelValues(outcomeOf(status, class)).Inc()
 	refuse(w, status, class)
 }
 

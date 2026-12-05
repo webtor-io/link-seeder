@@ -257,7 +257,7 @@ func runFetch(t *testing.T, r fetchRow) (*http.Response, string, []string) {
 	if src.URL == "" {
 		src = source{URL: srcURL, Size: 1000, ETag: srcETag}
 	}
-	resp, class := c.fetch(ctx, src, 10, 19)
+	resp, class := c.fetch(ctx, "chunk", src, 10, 19)
 	if resp != nil {
 		t.Cleanup(func() { _ = resp.Body.Close() })
 	}
@@ -346,7 +346,7 @@ func TestDefaultDialerRefuses(t *testing.T) {
 	c := newSourceClient(nil, nil, false, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	resp, class := c.fetch(ctx, source{URL: "http://127.0.0.1/x", Size: 1000, ETag: srcETag}, 0, 9)
+	resp, class := c.fetch(ctx, "chunk", source{URL: "http://127.0.0.1/x", Size: 1000, ETag: srcETag}, 0, 9)
 	if resp != nil {
 		_ = resp.Body.Close()
 	}

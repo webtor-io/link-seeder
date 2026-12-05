@@ -62,6 +62,7 @@ type chunkFetch struct {
 	written int64
 	err     error // the download stopped short; before ready, class is unreachable
 	done    bool
+	disk    bool // read from its file on disk, not from a download
 }
 
 // join is the download of chunk n of l, started for r if none runs; the
@@ -96,6 +97,8 @@ func (s *LinkSeeder) join(l *link, r *http.Request, dir string, n int64) (*chunk
 	// queue behind it.
 	if s.keep(l, r, dir) {
 		f.keep = filepath.Join(dir, "link", chunkName(l.VK8, n))
+	} else {
+		mt.chunks.WithLabelValues("skip").Inc()
 	}
 	s.fetches[key] = f
 	go f.download(ctx, l)
@@ -106,7 +109,7 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 	defer close(f.finished)
 	defer f.cancel()
 	start := f.n * chunkSize
-	resp, class := f.s.src.fetch(ctx, l.Src, start, start+f.size-1)
+	resp, class := f.s.src.fetch(ctx, "chunk", l.Src, start, start+f.size-1)
 	keep := f.keep
 	var got int64
 	var err error
@@ -114,6 +117,9 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 		defer resp.Body.Close()
 		if noStore(resp.Header) {
 			keep = ""
+			if f.keep != "" {
+				mt.chunks.WithLabelValues("skip").Inc()
+			}
 		}
 		if f.n == 0 {
 			// Ready once fp is checked: no byte of other content goes out.
@@ -153,6 +159,9 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 	// Its readers read on through the fd, renamed or removed.
 	if keep == "" || class != "" || err != nil || os.Rename(f.file.Name(), keep) != nil {
 		_ = os.Remove(f.file.Name())
+	} else {
+		mt.chunks.WithLabelValues("write").Inc()
+		f.s.wrote(f.key, f.session)
 	}
 	f.mu.Lock()
 	f.class, f.err, f.done = class, err, true
@@ -163,6 +172,7 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 // Write appends the source's bytes to the temp file and wakes the readers.
 func (f *chunkFetch) Write(p []byte) (int, error) {
 	n, err := f.file.Write(p)
+	mt.bytes.WithLabelValues("rx", "source", "self").Add(float64(n))
 	f.mu.Lock()
 	f.written += int64(n)
 	f.cond.Broadcast()
@@ -219,11 +229,11 @@ func (f *chunkFetch) wake() {
 
 // diskChunk is chunk n read from its file on disk: a download that is over,
 // in no map, with file its one reader's own.
-func diskChunk(s *LinkSeeder, file *os.File, n, size int64) *chunkFetch {
+func diskChunk(s *LinkSeeder, file *os.File, key string, n, size int64) *chunkFetch {
 	finished := make(chan struct{})
 	close(finished)
-	f := &chunkFetch{s: s, n: n, size: size, file: file, cancel: func() {}, finished: finished,
-		readers: 1, ready: true, written: size, done: true}
+	f := &chunkFetch{s: s, key: key, n: n, size: size, file: file, cancel: func() {}, finished: finished,
+		readers: 1, ready: true, written: size, done: true, disk: true}
 	f.cond = sync.NewCond(&f.mu)
 	return f
 }

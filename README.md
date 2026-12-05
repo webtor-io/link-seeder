@@ -157,6 +157,17 @@ A torrent-store without `PullLink` (below 2.2) logs once
 `link_seeder_recovered_panics_total` counts handlers that panicked and were
 answered `500`.
 
+All `link_seeder_*` series with known labels start at 0:
+`requests_total{outcome}` (the class of a refusal as `X-Link-Error` names it,
+else `ok`, `not_found`, `overloaded`, `method`, `error` for a failure of the
+pod's disk), `upstream_requests_total{kind,outcome}` (`chunk`, `exact`,
+`check`, `tail`), `bytes_total{dir,from,viewer}` (`viewer` is `self` when the
+session is the one that fetched the chunk, `unknown` when the pod's memory
+no longer holds who did), `upstream_ttfb_seconds`, `inflight`,
+`cache_chunks_total{op}`, `fp_mismatch_total`, `cache_bytes{shard,kind}`
+(counted every 10 minutes) and `hot_bytes_total{resource_id}` (IDs past 1 GiB
+sent in a UTC day, at most 5).
+
 ## Build
 
 ```

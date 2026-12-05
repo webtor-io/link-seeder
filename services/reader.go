@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 
 	log "github.com/sirupsen/logrus"
 )
@@ -57,7 +58,7 @@ func (lr *linkReader) prime(start, end int64, exact bool) string {
 			return classBusy
 		}
 		ctx, cancel := context.WithTimeout(lr.ctx, lr.s.chunkTimeout)
-		resp, class := lr.s.src.fetch(ctx, lr.l.Src, start, end)
+		resp, class := lr.s.src.fetch(ctx, "exact", lr.l.Src, start, end)
 		if class != "" {
 			cancel()
 			lr.s.budgets.refund(session, n)       // no byte came
@@ -129,7 +130,7 @@ func (lr *linkReader) fromDisk(k int64) (onDisk bool, class string) {
 		_ = f.Close()
 		return true, class
 	}
-	lr.cur = diskChunk(lr.s, f, k, chunkLen(lr.l.Src.Size, k))
+	lr.cur = diskChunk(lr.s, f, lr.l.ID+"."+strconv.FormatInt(k, 10), k, chunkLen(lr.l.Src.Size, k))
 	return true, ""
 }
 
@@ -150,7 +151,7 @@ func (lr *linkReader) joinChunk(k int64) (class string, err error) {
 			_ = f.Close()
 			return class, nil
 		}
-		lr.cur = diskChunk(lr.s, f, k, chunkLen(lr.l.Src.Size, k))
+		lr.cur = diskChunk(lr.s, f, lr.l.ID+"."+strconv.FormatInt(k, 10), k, chunkLen(lr.l.Src.Size, k))
 		return "", nil
 	}
 	f, err := lr.s.join(lr.l, lr.r, lr.dir, k)
@@ -170,6 +171,8 @@ func (lr *linkReader) Read(p []byte) (int, error) {
 	}
 	if lr.exact != nil && lr.pos == lr.exactAt && lr.pos <= lr.exactEnd {
 		n, err := lr.exact.Read(p[:min(int64(len(p)), lr.exactEnd-lr.pos+1)])
+		mt.bytes.WithLabelValues("rx", "source", "self").Add(float64(n))
+		lr.sent(nil, n)
 		lr.pos += int64(n)
 		lr.exactAt = lr.pos
 		return n, err
@@ -190,6 +193,7 @@ func (lr *linkReader) Read(p []byte) (int, error) {
 	// bytes=N- and requires 206.
 	n, err := lr.cur.readAt(lr.ctx, p[:min(int64(len(p)), lr.cur.size-(lr.pos-k*chunkSize))], lr.pos-k*chunkSize)
 	lr.pos += int64(n)
+	lr.sent(lr.cur, n)
 	return n, err
 }
 

@@ -92,12 +92,15 @@ const chunkMaxAge = 24 * time.Hour
 // size is not the chunk's (cut short by a power loss, no fsync); an old or
 // short chunk is removed and fetched again.
 func (s *LinkSeeder) hit(l *link, dir string, n int64) *os.File {
+	miss := mt.chunks.WithLabelValues("miss")
 	if s.cache.Off() {
+		miss.Inc()
 		return nil
 	}
 	p := filepath.Join(dir, "link", chunkName(l.VK8, n))
 	f, err := os.Open(p)
 	if err != nil {
+		miss.Inc()
 		return nil
 	}
 	maxAge := chunkMaxAge
@@ -107,7 +110,10 @@ func (s *LinkSeeder) hit(l *link, dir string, n int64) *os.File {
 	if fi, err := f.Stat(); err != nil || fi.Size() != chunkLen(l.Src.Size, n) || s.now().Sub(fi.ModTime()) > maxAge {
 		_ = f.Close()
 		_ = os.Remove(p)
+		mt.chunks.WithLabelValues("drop").Inc()
+		miss.Inc()
 		return nil
 	}
+	mt.chunks.WithLabelValues("hit").Inc()
 	return f
 }

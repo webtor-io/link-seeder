@@ -204,8 +204,10 @@ func (c *sourceClient) checkHop(u *url.URL) string {
 // bytes of that version, its body unread; the caller closes it. A slot of
 // the hop's site is held from before its request until the body is closed;
 // a hop onto another site trades it for one of that site, and none free is
-// busy.
-func (c *sourceClient) fetch(ctx context.Context, src source, start, end int64) (resp *http.Response, class string) {
+// busy. kind is what the request is for (chunk, exact, check or tail): it is
+// counted with its outcome.
+func (c *sourceClient) fetch(ctx context.Context, kind string, src source, start, end int64) (resp *http.Response, class string) {
+	defer func() { mt.upstream.WithLabelValues(kind, upstreamOutcome(class)).Inc() }()
 	u, err := url.Parse(src.URL)
 	if err != nil {
 		return nil, c.refuse("", 0, classRefused, nil) // err carries the address
@@ -238,8 +240,11 @@ func (c *sourceClient) fetch(ctx context.Context, src source, start, end int64) 
 			}
 			site, release = s, next
 		}
+		began := time.Now()
 		resp, err = c.http.Do((&http.Request{Method: http.MethodGet, URL: u, Header: h.Clone()}).WithContext(ctx))
-		if err != nil {
+		if err == nil {
+			mt.ttfb.Observe(time.Since(began).Seconds())
+		} else {
 			class = classUnreachable
 			if errors.Is(err, errSourceAddress) {
 				class = classRefused
