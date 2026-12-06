@@ -239,8 +239,8 @@ func TestClipLocateCodes(t *testing.T) {
 				if n := len(s.cdn.ranges()); n != 0 {
 					t.Fatalf("%d CDN requests", n)
 				}
-				if c.class == "busy" && s.res.n() != 1 {
-					t.Fatalf("%d Locates within the Retry-After, want 1", s.res.n())
+				if s.res.n() != 1 { // ruling R20: the second read is within the refusal's hold
+					t.Fatalf("%d Locates for two reads, want 1", s.res.n())
 				}
 			})
 		}

@@ -102,7 +102,7 @@ func (s *LinkSeeder) sweep(now time.Time) {
 		}
 	}
 	for id, e := range s.locs {
-		if e.run == nil && !now.Before(e.busy) && (e.loc == nil || now.Sub(e.loc.at) >= locatorTTL) {
+		if e.run == nil && !now.Before(e.until) && (e.loc == nil || now.Sub(e.loc.at) >= locatorTTL) {
 			delete(s.locs, id)
 		}
 	}

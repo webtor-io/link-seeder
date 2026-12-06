@@ -19,51 +19,51 @@ import (
 
 func TestLocateAnswer(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
-	loc, class, retry := locateAnswer(locatorReply(clipCDN, map[string]string{
+	loc, class, hold := locateAnswer(locatorReply(clipCDN, map[string]string{
 		"User-Agent": "Webtor/1 (+https://webtor.io)", "referer": clipPage, "Sec-Fetch-Mode": "navigate",
 		"Cookie": "a=b", "Authorization": "x", "Host": "cdn.example.org", "Range": "bytes=0-"}, "sess=s3cret"), nil, now)
 	want := http.Header{"User-Agent": {"Webtor/1 (+https://webtor.io)"}, "Referer": {clipPage}, "Sec-Fetch-Mode": {"navigate"}}
-	if class != "" || retry != 0 || loc.url != clipCDN || loc.host != "cdn.example.net" || loc.cookie != "sess=s3cret" ||
+	if class != "" || hold != 0 || loc.url != clipCDN || loc.host != "cdn.example.net" || loc.cookie != "sess=s3cret" ||
 		!loc.at.Equal(now) || !reflect.DeepEqual(loc.header, want) {
-		t.Fatalf("%+v %q %v", loc, class, retry)
+		t.Fatalf("%+v %q %v", loc, class, hold)
 	}
 	for _, c := range []struct {
 		name  string
 		reply *lrp.LocateReply
 		err   error
 		class string
-		retry time.Duration
-	}{
-		{"unsupported", refusalReply("unsupported"), nil, classGone, 0},
-		{"unavailable", refusalReply("unavailable"), nil, classGone, 0},
-		{"login", refusalReply("login"), nil, classGone, 0},
-		{"geo", refusalReply("geo"), nil, classGone, 0},
-		{"no_format", refusalReply("no_format"), nil, classChanged, 0},
-		{"local", refusalReply("local"), nil, classRefused, 0},
-		{"off", refusalReply("off"), nil, classOff, 0},
+		hold  time.Duration
+	}{ // ruling R20: a refusal holds 60 s, unreachable 30 s, busy its Retry-After
+		{"unsupported", refusalReply("unsupported"), nil, classGone, 60 * time.Second},
+		{"unavailable", refusalReply("unavailable"), nil, classGone, 60 * time.Second},
+		{"login", refusalReply("login"), nil, classGone, 60 * time.Second},
+		{"geo", refusalReply("geo"), nil, classGone, 60 * time.Second},
+		{"no_format", refusalReply("no_format"), nil, classChanged, 60 * time.Second},
+		{"local", refusalReply("local"), nil, classRefused, 60 * time.Second},
+		{"off", refusalReply("off"), nil, classOff, 60 * time.Second},
 		{"rate_limited", refusalReply("rate_limited"), nil, classBusy, 900 * time.Second},
-		{"refused", refusalReply("refused"), nil, classDenied, 0},
-		{"signed", refusalReply("signed"), nil, classRefused, 0},
-		{"network", refusalReply("network"), nil, classUnreachable, 0},
-		{"timeout", refusalReply("timeout"), nil, classUnreachable, 0},
-		{"broken", refusalReply("broken"), nil, classUnreachable, 0},
-		{"norange", refusalReply("norange"), nil, classUnreachable, 0},
-		{"a class of a later resolver", refusalReply("later"), nil, classUnreachable, 0},
-		{"empty reply", &lrp.LocateReply{}, nil, classUnreachable, 0},
-		{"locator without a host", locatorReply("", nil, ""), nil, classUnreachable, 0},
+		{"refused", refusalReply("refused"), nil, classDenied, 60 * time.Second},
+		{"signed", refusalReply("signed"), nil, classRefused, 60 * time.Second},
+		{"network", refusalReply("network"), nil, classUnreachable, 30 * time.Second},
+		{"timeout", refusalReply("timeout"), nil, classUnreachable, 30 * time.Second},
+		{"broken", refusalReply("broken"), nil, classUnreachable, 30 * time.Second},
+		{"norange", refusalReply("norange"), nil, classUnreachable, 30 * time.Second},
+		{"a class of a later resolver", refusalReply("later"), nil, classUnreachable, 30 * time.Second},
+		{"empty reply", &lrp.LocateReply{}, nil, classUnreachable, 30 * time.Second},
+		{"locator without a host", locatorReply("", nil, ""), nil, classUnreachable, 30 * time.Second},
 		{"resolver_busy", nil, busyErr("resolver_busy", "12"), classBusy, 12 * time.Second},
 		{"platform_breaker", nil, busyErr("platform_breaker", "600"), classBusy, 600 * time.Second},
 		{"retry_after not a number", nil, busyErr("resolver_busy", ""), classBusy, 30 * time.Second},
 		{"retry_after 0", nil, busyErr("resolver_busy", "0"), classBusy, 30 * time.Second},
 		{"retry_after below 0", nil, busyErr("platform_breaker", "-5"), classBusy, 30 * time.Second},
 		{"retry_after over 900", nil, busyErr("platform_breaker", "100000"), classBusy, 900 * time.Second},
-		{"ResourceExhausted of another domain", nil, status.Error(codes.ResourceExhausted, "quota"), classUnreachable, 0},
-		{"Unavailable", nil, status.Error(codes.Unavailable, "down"), classUnreachable, 0},
-		{"DeadlineExceeded", nil, status.Error(codes.DeadlineExceeded, "slow"), classUnreachable, 0},
-		{"Unimplemented", nil, status.Error(codes.Unimplemented, "no Locate"), classUnreachable, 0},
+		{"ResourceExhausted of another domain", nil, status.Error(codes.ResourceExhausted, "quota"), classUnreachable, 30 * time.Second},
+		{"Unavailable", nil, status.Error(codes.Unavailable, "down"), classUnreachable, 30 * time.Second},
+		{"DeadlineExceeded", nil, status.Error(codes.DeadlineExceeded, "slow"), classUnreachable, 30 * time.Second},
+		{"Unimplemented", nil, status.Error(codes.Unimplemented, "no Locate"), classUnreachable, 30 * time.Second},
 	} {
-		if loc, class, retry := locateAnswer(c.reply, c.err, now); loc != nil || class != c.class || retry != c.retry {
-			t.Errorf("%s: %v %q %v, want %q %v", c.name, loc != nil, class, retry, c.class, c.retry)
+		if loc, class, hold := locateAnswer(c.reply, c.err, now); loc != nil || class != c.class || hold != c.hold {
+			t.Errorf("%s: %v %q %v, want %q %v", c.name, loc != nil, class, hold, c.class, c.hold)
 		}
 	}
 }
@@ -107,8 +107,13 @@ func TestLocatorMemory(t *testing.T) {
 	if _, _, class := s.locatorOf(ctx, l, d); class != classGone || res.n() != 4 {
 		t.Fatalf("%q", class)
 	}
+	clk.Add(int64(locateHold - time.Second)) // ruling R20
+	if _, located, class := s.locatorOf(ctx, l, nil); located || class != classGone || res.n() != 4 || s.locateRetry(l.ID) != 0 {
+		t.Fatalf("within its hold: %v %q, %d calls, retry %d", located, class, res.n(), s.locateRetry(l.ID))
+	}
+	clk.Add(int64(time.Second))
 	if _, located, class := s.locatorOf(ctx, l, nil); !located || class != classGone || res.n() != 5 {
-		t.Fatal("a refusal other than busy was kept: the next read asks again")
+		t.Fatal("at the end of its hold: not asked again")
 	}
 }
 
@@ -172,7 +177,7 @@ func TestLocateBusyRemembered(t *testing.T) {
 	}
 }
 
-// Every Locate call is counted once by outcome; a busy held in memory is no call.
+// Every Locate call is counted once by outcome; a refusal held in memory is no call.
 func TestLocateCounted(t *testing.T) {
 	quietLog(t)
 	for _, c := range []struct {
@@ -183,18 +188,14 @@ func TestLocateCounted(t *testing.T) {
 		{locatorReply(clipCDN, nil, ""), nil, "ok"}, {refusalReply("login"), nil, "gone"},
 		{refusalReply("no_format"), nil, "changed"}, {refusalReply("local"), nil, "refused"},
 		{refusalReply("off"), nil, "off"}, {nil, status.Error(codes.Unavailable, "down"), "unreachable"},
-		{nil, busyErr("resolver_busy", "30"), "busy"},
+		{nil, busyErr("resolver_busy", "30"), "busy"}, {refusalReply("refused"), nil, "denied"},
 	} {
 		s, _, _ := newTestSeeder(t, nil, nil)
 		s.locate = (&fakeResolver{reply: c.reply, err: c.err}).locate
 		before := series(t, prometheus.DefaultGatherer)
 		s.locatorOf(context.Background(), clipLink(), nil)
-		s.locatorOf(context.Background(), clipLink(), nil) // in memory: a locator, or the busy
-		want := map[string]float64{"link_seeder_locate_total{outcome=" + c.outcome + "}": 1}
-		if c.outcome != "ok" && c.outcome != "busy" {
-			want["link_seeder_locate_total{outcome="+c.outcome+"}"] = 2 // not kept: asked again
-		}
-		wantDelta(t, delta(t, before), want)
+		s.locatorOf(context.Background(), clipLink(), nil) // in memory: a locator, or the refusal
+		wantDelta(t, delta(t, before), map[string]float64{"link_seeder_locate_total{outcome=" + c.outcome + "}": 1})
 	}
 }
 
@@ -203,11 +204,11 @@ func TestSweepLocators(t *testing.T) {
 	now := time.Now()
 	s.locs["old"] = &locEntry{loc: &locator{at: now.Add(-locatorTTL)}}
 	s.locs["young"] = &locEntry{loc: &locator{at: now.Add(-time.Minute)}}
-	s.locs["busy"] = &locEntry{busy: now.Add(time.Minute)}
-	s.locs["spent"] = &locEntry{busy: now.Add(-time.Second)}
+	s.locs["held"] = &locEntry{held: classGone, until: now.Add(time.Minute)}
+	s.locs["spent"] = &locEntry{held: classGone, until: now.Add(-time.Second)}
 	s.locs["running"] = &locEntry{run: &locateRun{done: make(chan struct{})}}
 	s.sweep(now)
-	if k := slices.Sorted(maps.Keys(s.locs)); !slices.Equal(k, []string{"busy", "running", "young"}) {
+	if k := slices.Sorted(maps.Keys(s.locs)); !slices.Equal(k, []string{"held", "running", "young"}) {
 		t.Fatalf("left %v", k)
 	}
 }

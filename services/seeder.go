@@ -80,7 +80,7 @@ type LinkSeeder struct {
 	fpChecks  map[string]*fpCheck    // by ID: the check of its edges in progress
 	watching  map[string]bool        // by ID: a stats stream's check of its source in progress
 	writers   map[string]writer      // by ID.number: the session that fetched the chunk
-	locs      map[string]*locEntry   // by ID: a clip's locator, its Locate in progress, Locate's busy
+	locs      map[string]*locEntry   // by ID: a clip's locator, its Locate in progress, Locate's refusal held
 
 	statsMu sync.Mutex
 	stats   map[string]*linkStat // by ID, while a stats stream of it is open
