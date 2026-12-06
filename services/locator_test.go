@@ -53,6 +53,8 @@ func TestLocateAnswer(t *testing.T) {
 		{"resolver_busy", nil, busyErr("resolver_busy", "12"), classBusy, 12 * time.Second},
 		{"platform_breaker", nil, busyErr("platform_breaker", "600"), classBusy, 600 * time.Second},
 		{"retry_after not a number", nil, busyErr("resolver_busy", ""), classBusy, 30 * time.Second},
+		{"retry_after 0", nil, busyErr("resolver_busy", "0"), classBusy, 30 * time.Second},
+		{"retry_after below 0", nil, busyErr("platform_breaker", "-5"), classBusy, 30 * time.Second},
 		{"retry_after over 900", nil, busyErr("platform_breaker", "100000"), classBusy, 900 * time.Second},
 		{"ResourceExhausted of another domain", nil, status.Error(codes.ResourceExhausted, "quota"), classUnreachable, 0},
 		{"Unavailable", nil, status.Error(codes.Unavailable, "down"), classUnreachable, 0},
