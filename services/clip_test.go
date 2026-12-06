@@ -218,6 +218,8 @@ func TestClipLocateCodes(t *testing.T) {
 		{"unavailable", refusalReply("unavailable"), nil, 404, "gone", ""},
 		{"no_format", refusalReply("no_format"), nil, 404, "changed", ""},
 		{"local", refusalReply("local"), nil, 404, "refused", ""},
+		{"refused", refusalReply("refused"), nil, 404, "denied", ""},
+		{"signed", refusalReply("signed"), nil, 404, "refused", ""},
 		{"off", refusalReply("off"), nil, 424, "off", "30"},
 		{"timeout", refusalReply("timeout"), nil, 424, "unreachable", "30"},
 		{"rate_limited", refusalReply("rate_limited"), nil, 424, "busy", "900"},

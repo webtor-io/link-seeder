@@ -19,7 +19,7 @@ import (
 const (
 	locatorTTL        = 30 * time.Minute
 	locateTimeout     = 35 * time.Second
-	locateBusyRetry   = 900 * time.Second // Retry-After of rate_limited and refused; the cap of retry_after
+	locateBusyRetry   = 900 * time.Second // Retry-After of rate_limited; the cap of retry_after
 	locateBusyDefault = 30 * time.Second  // resolver_busy or platform_breaker without a readable retry_after
 )
 
@@ -27,12 +27,15 @@ const (
 var locatorHeaders = []string{"User-Agent", "Referer", "Origin", "Accept", "Accept-Language", "Sec-Fetch-Mode"}
 
 // locateClasses is the X-Link-Error of each refusal class of Locate
-// (contract §1.3, column link-seeder); any other class, norange and signed
-// (Resolve's only) and a later resolver's among them, is unreachable.
+// (contract §1.3, column link-seeder); any other class, norange (Resolve's
+// only) and a later resolver's among them, is unreachable. A platform's
+// refused (its 403) is one post's: it opens no breaker on its own (ruling
+// R18), so it is denied, not busy; signed is a page a secret pattern now
+// matches (R19).
 var locateClasses = map[string]string{
 	"unsupported": classGone, "unavailable": classGone, "login": classGone, "geo": classGone,
-	"no_format": classChanged, "local": classRefused, "off": classOff,
-	"rate_limited": classBusy, "refused": classBusy,
+	"no_format": classChanged, "local": classRefused, "signed": classRefused, "off": classOff,
+	"refused": classDenied, "rate_limited": classBusy,
 }
 
 // classStale is a stats check of a clip that asked no one: no live locator

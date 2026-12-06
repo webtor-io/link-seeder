@@ -25,7 +25,7 @@ var (
 	bytesFrom = []string{"cache", "source"}
 	viewers   = []string{"self", "other", "unknown"}
 	// locateOutcomes are the outcome labels of link_seeder_locate_total.
-	locateOutcomes = []string{"ok", classGone, classChanged, classRefused, classOff, classUnreachable, classBusy}
+	locateOutcomes = []string{"ok", classGone, classDenied, classChanged, classRefused, classOff, classUnreachable, classBusy}
 )
 
 type metrics struct {
