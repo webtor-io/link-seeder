@@ -145,8 +145,8 @@ and `3` only in the one frame sent when the pod stops.
 
 - `total` is the descriptor's size, `completed` the bytes of the ID's whole,
   fresh chunks of its version on the node (by `hit`'s rules, 0 with the cache
-  off). `source.host` is the hostname of the descriptor's URL, `""` until
-  the store has given a descriptor. While the store refuses, `total` and
+  off). `source.host` is the hostname of the descriptor's URL (of a clip,
+  its page's), `""` until the store has given a descriptor. While the store refuses, `total` and
   `host` keep the last descriptor's and `completed` is 0. `source.state` is
   `""` (no answer yet), `ok` or the class `X-Link-Error` names; `rate` is
   bytes/s read from the source on this pod, the mean of the last 5 whole
@@ -201,13 +201,21 @@ CDN address that the link-resolver of this node makes on request.
   validator are checked as for any link.
 - Of the locator's headers only six are carried: `User-Agent`, `Referer`,
   `Origin`, `Accept`, `Accept-Language`, `Sec-Fetch-Mode`. `User-Agent` is the
-  locator's, else `Webtor/1`. Its cookie goes to the locator's host only, and
-  only over https; on every hop elsewhere it is dropped.
+  locator's, else `Webtor/1 (+https://webtor.io)`. Its cookie goes to the
+  locator's host only, and only over https: on every hop elsewhere it is
+  dropped, and a hop over http onto the locator's host is refused `denied`
+  before it is dialed.
 - Chunks are written only under a strong `ETag`; without one every miss is read
   through. `cache: off` applies as to any link.
+- A refusal of `Locate` is the ID's answer on the pod without a new call:
+  `gone`, `changed`, `off`, `denied` and `refused` for 60 s, `unreachable` for
+  30 s, `busy` until its `Retry-After`. Each call is an engine run that spends
+  the platform's budget.
 - `Locate` is never called for `?stats`, `?warmup`, `?done` or `HEAD`. A `?stats`
-  check asks the source only through a locator already in memory; a refusal of
-  that locator is dropped, not taken for the clip's state.
+  check asks the source only through a locator already in memory. That
+  locator's `gone` or `denied` may be its expiry: the locator is dropped and
+  the answer is not taken for the clip's state. Any other answer is taken for
+  it, as for a file, and `changed` also drops the version's chunks.
 
 ## Response codes (the full set, as the later tasks fill it in)
 
@@ -232,12 +240,13 @@ CDN address that the link-resolver of this node makes on request.
 |---|---|
 | `unsupported`, `unavailable`, `login`, `geo` | `404`, `gone` |
 | `no_format` | `404`, `changed` |
-| `local` | `404`, `refused` |
+| `refused` (a post's 403: on its own it opens no breaker) | `404`, `denied` |
+| `local`, `signed` (the page matches a `secret` pattern now) | `404`, `refused` |
 | `off` | `424`, `off` |
-| `rate_limited`, `refused`, `resolver_busy`, `platform_breaker` | `424`, `busy`, `Retry-After` |
-| `network`, `timeout`, `broken`, `signed`, any other class, a failed call | `424`, `unreachable` |
+| `rate_limited`, `resolver_busy`, `platform_breaker` | `424`, `busy`, `Retry-After` |
+| `network`, `timeout`, `broken`, `norange`, any other class, a failed call | `424`, `unreachable` |
 
-`Retry-After` is 900 for `rate_limited` and `refused`, else the resolver's
+`Retry-After` is 900 for `rate_limited`, else the resolver's
 `retry_after` (30 when it is not a number or is not above 0, at most 900). It
 holds on the pod: until it passes, `Locate` of that ID is not called.
 
@@ -293,7 +302,7 @@ pod's disk; a `?stats` stream and `?warmup` count in none),
 `tail`, `watch`), `bytes_total{dir,from,viewer}` (`viewer` is `self` when
 the session is the one that fetched the chunk, `unknown` when the pod's
 memory no longer holds who did), `upstream_ttfb_seconds`, `inflight`,
-`cache_chunks_total{op}`, `locate_total{outcome}` (`ok`, `gone`, `changed`,
+`cache_chunks_total{op}`, `locate_total{outcome}` (`ok`, `gone`, `denied`, `changed`,
 `refused`, `off`, `unreachable`, `busy`; one per `Locate` call), `fp_mismatch_total`, `cache_bytes{shard,kind}`
 (counted every 10 minutes) and `hot_bytes_total{resource_id}` (IDs past 1 GiB
 sent in a UTC day, at most 5).
