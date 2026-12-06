@@ -8,7 +8,8 @@ its web server, log redaction, shard dirs with `.touch` and `.lock`, and the
 stall guard are copies (each file names its source revision).
 
 Without `TORRENT_STORE_SERVICE_HOST` every read of a link answers `424` with
-`X-Link-Error: off`.
+`X-Link-Error: off`; so does every read of a clip (below) without
+`LINK_RESOLVER_LOCAL_SERVICE_HOST`.
 
 ## What it answers
 
@@ -181,6 +182,33 @@ and `3` only in the one frame sent when the pod stops.
   `.touch`, `.lock` or the ID's dir. Rate and state are the pod's memory;
   `completed` is the node's shared disk.
 
+## Clips
+
+A clip is a link whose descriptor says `k: clip`: a public post's video, which
+has no stable source address. Its bytes are read at a locator, a short-lived
+CDN address that the link-resolver of this node makes on request.
+
+- `Locate {plat, page, key, item, fmt}` goes to the resolver of the same node
+  (Service `link-resolver-local`, `internalTrafficPolicy: Local`), so the
+  extraction and the reading start from one address. The descriptor reads as a
+  link of its page's host: `source.host` is the page's host.
+- The locator is kept in the pod's memory by ID for at most 30 min, and one
+  `Locate` of an ID runs at a time. It is checked at every request to the
+  source, that is between chunks too.
+- A CDN's `gone` or `denied` on an old locator causes one new `Locate` and one
+  retry; the second answer is final.
+- `Locate` picks the format: `no_format` answers `changed`. The length and the
+  validator are checked as for any link.
+- Of the locator's headers only six are carried: `User-Agent`, `Referer`,
+  `Origin`, `Accept`, `Accept-Language`, `Sec-Fetch-Mode`. `User-Agent` is the
+  locator's, else `Webtor/1`. Its cookie goes to the locator's host only, and
+  only over https; on every hop elsewhere it is dropped.
+- Chunks are written only under a strong `ETag`; without one every miss is read
+  through. `cache: off` applies as to any link.
+- `Locate` is never called for `?stats`, `?warmup`, `?done` or `HEAD`. A `?stats`
+  check asks the source only through a locator already in memory; a refusal of
+  that locator is dropped, not taken for the clip's state.
+
 ## Response codes (the full set, as the later tasks fill it in)
 
 | State | Answer |
@@ -197,6 +225,21 @@ and `3` only in the one frame sent when the pod stops.
 | no source slot on the pod or for the site, session budget spent | `424`, `busy` |
 | this pod's disk failed (a chunk's temp file not made or not written; chunk 0's fp head and every other chunk's first byte are on disk before the status) | `500`, one Error line |
 | cut mid-body (also: 30 s per chunk, no slot or budget for the next chunk, a verdict refused at the next chunk) | connection drop (THP resumes with `Range` and requires `206`); a cut before a chunk (busy, verdict, source refusal) logs one Info line by ID, chunk and class and counts `requests_total` by that class, not `ok` |
+
+`Locate`'s refusals answer by their class:
+
+| `Locate` | Answer |
+|---|---|
+| `unsupported`, `unavailable`, `login`, `geo` | `404`, `gone` |
+| `no_format` | `404`, `changed` |
+| `local` | `404`, `refused` |
+| `off` | `424`, `off` |
+| `rate_limited`, `refused`, `resolver_busy`, `platform_breaker` | `424`, `busy`, `Retry-After` |
+| `network`, `timeout`, `broken`, `signed`, any other class, a failed call | `424`, `unreachable` |
+
+`Retry-After` is 900 for `rate_limited` and `refused`, else the resolver's
+`retry_after` (30 when it is not a number or is not above 0, at most 900). It
+holds on the pod: until it passes, `Locate` of that ID is not called.
 
 All but `building` (Э5) are answered now.
 
@@ -215,6 +258,8 @@ All but `building` (Э5) are answered now.
 | `--torrent-store-host` | `TORRENT_STORE_SERVICE_HOST`, `TORRENT_STORE_HOST` | none: every link read answers `424 off` | torrent-store gRPC host |
 | `--torrent-store-port` | `TORRENT_STORE_SERVICE_PORT`, `TORRENT_STORE_PORT` | `50051` | torrent-store gRPC port |
 | `--link-sources-allow-private` | `LINK_SOURCES_ALLOW_PRIVATE` | `false` | lets sources on private networks (RFC 1918, `fc00::/7`) be read; loopback, link-local and the other local classes stay refused |
+| `--link-resolver-local-host` | `LINK_RESOLVER_LOCAL_SERVICE_HOST` | none: every clip read answers `424 off` | set by Kubernetes from the Service `link-resolver-local` |
+| `--link-resolver-local-port` | `LINK_RESOLVER_LOCAL_SERVICE_PORT` | `50051` | no `LINK_RESOLVER_LOCAL_PORT` fallback: Kubernetes puts `tcp://…` there |
 | probe, Prometheus, pprof, shutdown flags | as in common-services | `8081`, `8083`, `8082` | |
 
 Sources are read on ports 80 and 443 only, at public addresses (judged at
@@ -228,6 +273,8 @@ link deny hosts: <path>, re-read every 30s
 link cache switch: off, LINK_CACHE_FILE is not set (the cache is on)
 link cache switch: <path>, re-read every 30s
 link store: off, TORRENT_STORE_SERVICE_HOST is not set (every link read answers 424 off)
+clips: off, LINK_RESOLVER_LOCAL_SERVICE_HOST is not set
+clips: on, link-resolver-local <host>:<port>
 ```
 
 A torrent-store without `PullLink` (below 2.2) logs once
@@ -246,7 +293,8 @@ pod's disk; a `?stats` stream and `?warmup` count in none),
 `tail`, `watch`), `bytes_total{dir,from,viewer}` (`viewer` is `self` when
 the session is the one that fetched the chunk, `unknown` when the pod's
 memory no longer holds who did), `upstream_ttfb_seconds`, `inflight`,
-`cache_chunks_total{op}`, `fp_mismatch_total`, `cache_bytes{shard,kind}`
+`cache_chunks_total{op}`, `locate_total{outcome}` (`ok`, `gone`, `changed`,
+`refused`, `off`, `unreachable`, `busy`; one per `Locate` call), `fp_mismatch_total`, `cache_bytes{shard,kind}`
 (counted every 10 minutes) and `hot_bytes_total{resource_id}` (IDs past 1 GiB
 sent in a UTC day, at most 5).
 
