@@ -504,26 +504,30 @@ func TestClipStats(t *testing.T) {
 		}
 	})
 	t.Run("the CDN refuses the locator in memory", func(t *testing.T) {
-		c := seedClip(t, fill(1000), srcETag, "")
-		clk := testClock(c.s)
-		t0 := c.s.now()
-		readAll(t, c.s, c.id, c.data)
-		waitFetches(t, c.s)
-		before := chunkSizes(t, linkDir(t, c.dataDir, c.id))
-		c.cdn.set(statusSource(403))
-		e := c.s.openStat(c.id)
-		defer c.s.closeStat(c.id)
-		tick(c.s, clk, e, confirmEvery)
-		f := tick(c.s, clk, e, time.Second)
-		if f.Source.State != "ok" || f.Source.CheckedAt != t0.Unix() || c.s.peekLocator(c.id) != nil || c.res.n() != 1 ||
-			!maps.Equal(chunkSizes(t, linkDir(t, c.dataDir, c.id)), before) {
-			t.Fatalf("frame %+v, locator kept %v, %d Locates: an old locator's refusal is no answer about the clip",
-				f.Source, c.s.peekLocator(c.id) != nil, c.res.n())
-		}
-		n := len(c.cdn.ranges())
-		tick(c.s, clk, e, confirmEvery)
-		if len(c.cdn.ranges()) != n || c.res.n() != 1 {
-			t.Fatal("checked again without a locator")
+		for _, code := range []int{403, 404, 410, 401} { // denied and gone alike
+			t.Run(fmt.Sprint(code), func(t *testing.T) {
+				c := seedClip(t, fill(1000), srcETag, "")
+				clk := testClock(c.s)
+				t0 := c.s.now()
+				readAll(t, c.s, c.id, c.data)
+				waitFetches(t, c.s)
+				before := chunkSizes(t, linkDir(t, c.dataDir, c.id))
+				c.cdn.set(statusSource(code))
+				e := c.s.openStat(c.id)
+				defer c.s.closeStat(c.id)
+				tick(c.s, clk, e, confirmEvery)
+				f := tick(c.s, clk, e, time.Second)
+				if f.Source.State != "ok" || f.Source.CheckedAt != t0.Unix() || c.s.peekLocator(c.id) != nil || c.res.n() != 1 ||
+					!maps.Equal(chunkSizes(t, linkDir(t, c.dataDir, c.id)), before) {
+					t.Fatalf("frame %+v, locator kept %v, %d Locates: an old locator's refusal is no answer about the clip",
+						f.Source, c.s.peekLocator(c.id) != nil, c.res.n())
+				}
+				n := len(c.cdn.ranges())
+				tick(c.s, clk, e, confirmEvery)
+				if len(c.cdn.ranges()) != n || c.res.n() != 1 {
+					t.Fatal("checked again without a locator")
+				}
+			})
 		}
 	})
 	t.Run("past locatorTTL the checks stop", func(t *testing.T) {
