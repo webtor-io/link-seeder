@@ -68,7 +68,7 @@ type LinkSeeder struct {
 	now          func() time.Time
 	budgets      budgets
 	hot          *hotBytes
-	checks       sync.WaitGroup // the stats streams' checks of sources in progress
+	checks       sync.WaitGroup // background work in progress: the stats streams' checks of sources, Locates
 
 	mu        sync.Mutex
 	inflight  map[string]int         // answers in progress by ID
@@ -79,6 +79,7 @@ type LinkSeeder struct {
 	fpChecks  map[string]*fpCheck    // by ID: the check of its edges in progress
 	watching  map[string]bool        // by ID: a stats stream's check of its source in progress
 	writers   map[string]writer      // by ID.number: the session that fetched the chunk
+	locs      map[string]*locEntry   // by ID: a clip's locator, its Locate in progress, Locate's busy
 
 	statsMu sync.Mutex
 	stats   map[string]*linkStat // by ID, while a stats stream of it is open
@@ -110,6 +111,7 @@ func NewLinkSeeder(c *cli.Context, tom *TouchMap, lsm *LinkStoreMap, src *source
 		fpChecks:     map[string]*fpCheck{},
 		watching:     map[string]bool{},
 		writers:      map[string]writer{},
+		locs:         map[string]*locEntry{},
 		stats:        map[string]*linkStat{},
 		hot:          newHotBytes(mt.hotBytes),
 	}

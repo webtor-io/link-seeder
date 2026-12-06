@@ -69,6 +69,9 @@ func startSeries() []string {
 	for _, op := range []string{"hit", "miss", "write", "skip", "drop"} {
 		s = append(s, "link_seeder_cache_chunks_total{op="+op+"}")
 	}
+	for _, o := range []string{"ok", "gone", "changed", "refused", "off", "unreachable", "busy"} {
+		s = append(s, "link_seeder_locate_total{outcome="+o+"}")
+	}
 	return s
 }
 

@@ -1,0 +1,189 @@
+package services
+
+import (
+	"context"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"time"
+
+	log "github.com/sirupsen/logrus"
+	lrp "github.com/webtor-io/link-resolver/proto"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// The values of the clips contract (§1.3, §1.4, §3.3).
+const (
+	locatorTTL        = 30 * time.Minute
+	locateTimeout     = 35 * time.Second
+	locateBusyRetry   = 900 * time.Second // Retry-After of rate_limited and refused; the cap of retry_after
+	locateBusyDefault = 30 * time.Second  // resolver_busy or platform_breaker without a readable retry_after
+)
+
+// locatorHeaders are the headers of a locator a read carries; any other is dropped.
+var locatorHeaders = []string{"User-Agent", "Referer", "Origin", "Accept", "Accept-Language", "Sec-Fetch-Mode"}
+
+// locateClasses is the X-Link-Error of each refusal class of Locate
+// (contract §1.3, column link-seeder); any other class, norange and signed
+// (Resolve's only) and a later resolver's among them, is unreachable.
+var locateClasses = map[string]string{
+	"unsupported": classGone, "unavailable": classGone, "login": classGone, "geo": classGone,
+	"no_format": classChanged, "local": classRefused, "off": classOff,
+	"rate_limited": classBusy, "refused": classBusy,
+}
+
+// locator is where a clip's bytes are served now: Locate's answer. Never logged.
+type locator struct {
+	url    string
+	host   string      // url's host: the one host its cookie goes to
+	header http.Header // locatorHeaders only, canonical keys
+	cookie string      // the Cookie header for host; "" none
+	at     time.Time   // when Locate answered
+}
+
+// locEntry is a clip's locator state on the pod, by ID, under s.mu.
+type locEntry struct {
+	loc  *locator   // nil: none in memory
+	run  *locateRun // the Locate in progress
+	busy time.Time  // Locate answered busy: none before this
+}
+
+// locateRun is a Locate in progress; loc and class are set before done closes.
+type locateRun struct {
+	done  chan struct{}
+	loc   *locator
+	class string
+}
+
+// locateAnswer reads Locate's answer at now: the locator, or the refusal's
+// X-Link-Error class and, for busy, how long it holds.
+func locateAnswer(reply *lrp.LocateReply, err error, now time.Time) (loc *locator, class string, retry time.Duration) {
+	if err != nil {
+		st, _ := status.FromError(err)
+		if st.Code() != codes.ResourceExhausted {
+			return nil, classUnreachable, 0
+		}
+		for _, d := range st.Details() {
+			if e, ok := d.(*errdetails.ErrorInfo); ok && e.GetDomain() == "link-resolver" &&
+				(e.GetReason() == "resolver_busy" || e.GetReason() == "platform_breaker") {
+				return nil, classBusy, busyRetry(e.GetMetadata()["retry_after"])
+			}
+		}
+		return nil, classUnreachable, 0
+	}
+	if r := reply.GetRefusal(); r != nil {
+		class, ok := locateClasses[r.GetClass()]
+		switch {
+		case !ok:
+			return nil, classUnreachable, 0
+		case class == classBusy:
+			return nil, class, locateBusyRetry
+		}
+		return nil, class, 0
+	}
+	l := reply.GetLocator() // nil, an empty reply among them, reads as no host
+	u, perr := url.Parse(l.GetUrl())
+	if perr != nil || u.Hostname() == "" {
+		return nil, classUnreachable, 0
+	}
+	h := http.Header{}
+	for k, v := range l.GetHeaders() {
+		if k = http.CanonicalHeaderKey(k); slices.Contains(locatorHeaders, k) {
+			h.Set(k, v)
+		}
+	}
+	return &locator{url: l.GetUrl(), host: u.Hostname(), header: h, cookie: l.GetCookie(), at: now}, "", 0
+}
+
+// busyRetry is retry_after of the resolver's busy: whole seconds up to
+// locateBusyRetry, locateBusyDefault unless a positive number.
+func busyRetry(s string) time.Duration {
+	n, err := strconv.Atoi(s)
+	if err != nil || n <= 0 {
+		return locateBusyDefault
+	}
+	return time.Duration(min(n, int(locateBusyRetry/time.Second))) * time.Second
+}
+
+// locatorOf is l's locator: the one in memory younger than locatorTTL unless
+// it is stale, else a new one from Locate, one per ID at a time, which every
+// caller waits for until its ctx is done (unreachable). located: the answer
+// is of a Locate made during this call. class: Locate's refusal as
+// X-Link-Error; busy also while Locate's busy holds, without a call.
+func (s *LinkSeeder) locatorOf(ctx context.Context, l *link, stale *locator) (loc *locator, located bool, class string) {
+	s.mu.Lock()
+	e := s.locs[l.ID]
+	if e == nil {
+		e = &locEntry{}
+		s.locs[l.ID] = e
+	}
+	now := s.now()
+	if e.loc != nil && e.loc != stale && now.Sub(e.loc.at) < locatorTTL {
+		loc = e.loc
+		s.mu.Unlock()
+		return loc, false, ""
+	}
+	e.loc = nil
+	run := e.run
+	if run == nil {
+		if now.Before(e.busy) {
+			s.mu.Unlock()
+			return nil, false, classBusy
+		}
+		run = &locateRun{done: make(chan struct{})}
+		e.run = run
+		s.checks.Add(1)
+		go s.runLocate(l, e, run)
+	}
+	s.mu.Unlock()
+	// ponytail: a cold Locate counts against the chunk's 30 s (chunkTimeout); its own deadline if 4.10 shows it
+	select {
+	case <-run.done:
+		return run.loc, true, run.class
+	case <-ctx.Done():
+		return nil, false, classUnreachable
+	}
+}
+
+// runLocate asks Locate for l on a deadline of its own, so a reader who
+// leaves does not end it for the others, and keeps the answer in e.
+func (s *LinkSeeder) runLocate(l *link, e *locEntry, run *locateRun) {
+	defer s.checks.Done()
+	ctx, cancel := context.WithTimeout(context.Background(), locateTimeout)
+	defer cancel()
+	c := l.Clip
+	reply, err := s.locate(ctx, &lrp.LocateRequest{Plat: c.Plat, Page: c.Page, Key: c.Key, Item: int32(c.Item), Fmt: c.Fmt})
+	loc, class, retry := locateAnswer(reply, err, s.now())
+	mt.locate.WithLabelValues(upstreamOutcome(class)).Inc()
+	if class != "" {
+		log.WithFields(log.Fields{"id": l.ID, "class": class, "refusal": reply.GetRefusal().GetClass(),
+			"code": status.Code(err).String()}).Warn("refused a clip locator")
+	}
+	s.mu.Lock()
+	e.run, e.loc = nil, loc
+	if class == classBusy {
+		e.busy = s.now().Add(retry)
+	}
+	run.loc, run.class = loc, class
+	s.mu.Unlock()
+	close(run.done)
+}
+
+// locateRetry is the seconds, rounded up, until id may be located again
+// after Locate answered busy; 0: none.
+func (s *LinkSeeder) locateRetry(id string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.locs[id]
+	if e == nil {
+		return 0
+	}
+	d := e.busy.Sub(s.now())
+	if d <= 0 {
+		return 0
+	}
+	return int((d + time.Second - 1) / time.Second)
+}
