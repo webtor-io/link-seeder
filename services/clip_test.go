@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 	lrp "github.com/webtor-io/link-resolver/proto"
 	"github.com/webtor-io/torrent-store/links"
@@ -386,4 +387,88 @@ func TestClipLogsNoLocator(t *testing.T) {
 	if refusals != 1 {
 		t.Fatalf("%d lines of the refused locator, want 1", refusals)
 	}
+}
+
+func TestClipChunks(t *testing.T) {
+	quietLog(t)
+	lm := srcMTime.Format(http.TimeFormat)
+	data := fill(6 << 20)
+	chunks := func(t *testing.T, c *clipSeed) int {
+		n := 0
+		for name := range chunkSizes(t, linkDir(t, c.dataDir, c.id)) {
+			if strings.HasPrefix(name, vk8(t, c.s, c.id)+".") {
+				n++
+			}
+		}
+		return n
+	}
+	for _, c := range []struct {
+		name, etag, mtime string
+		cc                *links.CacheControl
+		private           bool
+		want              int
+	}{
+		{"strong etag", srcETag, "", nil, false, 2},
+		{"last-modified only", "", lm, nil, false, 0}, // Review Focus 5
+		{"weak etag", `W/"5f3a"`, lm, nil, false, 0},
+		{"nostore in the descriptor", srcETag, "", &links.CacheControl{NoStore: true}, false, 0},
+		{"private at the CDN", srcETag, "", nil, true, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := seedClip(t, data, c.etag, c.mtime)
+			if c.cc != nil {
+				s.descs[s.id] = withCC(t, s.descs[s.id], c.cc)
+			}
+			if c.private {
+				full := cdnSource(c.etag, srcMTime, data)
+				s.cdn.set(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Cache-Control", "private")
+					full.ServeHTTP(w, r)
+				}))
+			}
+			before := series(t, prometheus.DefaultGatherer)
+			readAll(t, s.s, s.id, data)
+			waitFetches(t, s.s)
+			if got, w := chunks(t, s), delta(t, before)["link_seeder_cache_chunks_total{op=write}"]; got != c.want || int(w) != c.want {
+				t.Fatalf("%d chunks, write +%v; want %d", got, w, c.want)
+			}
+			n := len(s.cdn.ranges())
+			readAll(t, s.s, s.id, data)
+			if asked := len(s.cdn.ranges()) - n; (c.want == 0) != (asked >= 2) {
+				t.Fatalf("second read asked the CDN %d times with %d chunks on disk", asked, c.want)
+			}
+		})
+	}
+	t.Run("a file under last-modified only", func(t *testing.T) { // the rule is a clip's alone
+		id, desc := mkLink(t, srcURL, "b.mp4", "video/mp4", data, "", lm)
+		s, dataDir, _ := newTestSeeder(t, map[string]http.Handler{"files.example.org:80": cdnSource("", srcMTime, data)}, map[string][]byte{id: desc})
+		readAll(t, s, id, data)
+		waitFetches(t, s)
+		if n := len(chunkSizes(t, linkDir(t, dataDir, id))); n != 2 {
+			t.Fatalf("%d chunks, want 2", n)
+		}
+	})
+	t.Run("from disk past locatorTTL", func(t *testing.T) {
+		s := seedClip(t, data, srcETag, "")
+		clk := testClock(s.s)
+		readAll(t, s.s, s.id, data)
+		waitFetches(t, s.s)
+		clk.Add(int64(locatorTTL))
+		n := len(s.cdn.ranges())
+		readAll(t, s.s, s.id, data)
+		if s.res.n() != 2 || !slices.Equal(s.cdn.ranges()[n:], []string{"bytes=0-0"}) {
+			t.Fatalf("%d Locates, CDN asked %q: want the check alone, through a new locator", s.res.n(), s.cdn.ranges()[n:])
+		}
+	})
+	t.Run("removed after it was cached", func(t *testing.T) {
+		s := seedClip(t, data, srcETag, "")
+		clk := testClock(s.s)
+		readAll(t, s.s, s.id, data)
+		waitFetches(t, s.s)
+		clk.Add(int64(locatorTTL))
+		s.res.set(refusalReply("unavailable"), nil)
+		if rec := serve(s.s, linkReq(http.MethodGet, s.id, "b.mp4", "")); rec.Code != 404 || rec.Header().Get("X-Link-Error") != "gone" || chunks(t, s) != 0 {
+			t.Fatalf("%d %q, %d chunks", rec.Code, rec.Header().Get("X-Link-Error"), chunks(t, s))
+		}
+	})
 }
