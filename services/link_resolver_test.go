@@ -1,14 +1,19 @@
 package services
 
 import (
+	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"slices"
+	"sync"
 	"testing"
 
 	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/urfave/cli"
+	lrp "github.com/webtor-io/link-resolver/proto"
+	"google.golang.org/grpc"
 )
 
 // runResolverFlags runs an app of RegisterLinkResolverFlags(nil) under env
@@ -114,5 +119,64 @@ func TestClipOffWithoutResolver(t *testing.T) {
 	// as an answer kept: without watchCheck's rule, "refused" on every clip.
 	if st, at := s.lastAnswer(id); !at.IsZero() {
 		t.Fatalf("the stats stream asked the source: %q at %v", st, at)
+	}
+}
+
+// serveResolver serves srv over gRPC on loopback until the test ends and is
+// the client of it.
+func serveResolver(t *testing.T, srv lrp.LinkResolverServer) *LinkResolver {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := grpc.NewServer()
+	lrp.RegisterLinkResolverServer(g, srv)
+	go func() { _ = g.Serve(lis) }()
+	t.Cleanup(g.Stop)
+	return &LinkResolver{host: "127.0.0.1", port: lis.Addr().(*net.TCPAddr).Port}
+}
+
+// locateServer answers Locate with reply or err (under mu) and records the request.
+type locateServer struct {
+	lrp.UnimplementedLinkResolverServer
+	mu    sync.Mutex
+	reply *lrp.LocateReply
+	err   error
+	got   chan *lrp.LocateRequest
+}
+
+func (l *locateServer) Locate(_ context.Context, in *lrp.LocateRequest) (*lrp.LocateReply, error) {
+	l.got <- in
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.reply, l.err
+}
+
+// TestLocateWire: the client of the process reads a locator, and a busy
+// with its ErrorInfo, from a real gRPC resolver.
+func TestLocateWire(t *testing.T) {
+	quietLog(t)
+	data := fill(1000)
+	id, desc := mkClip(t, data, srcETag, "")
+	srv := &locateServer{reply: locatorReply(clipCDN, clipHeaders, clipCookie), got: make(chan *lrp.LocateRequest, 4)}
+	lr := serveResolver(t, srv)
+	t.Cleanup(lr.Close)
+	cdn := &swapSource{h: cdnSource(srcETag, srcMTime, data)}
+	s, _, _ := newTestSeeder(t, map[string]http.Handler{"cdn.example.net:443": cdn}, map[string][]byte{id: desc})
+	s.locate = lr.Locate
+	if rec := serve(s, linkReq(http.MethodGet, id, "b.mp4", "bytes=0-0")); rec.Code != 206 {
+		t.Fatal(rec.Code)
+	}
+	if in := <-srv.got; in.GetPlat() != "example" || in.GetPage() != clipPage || in.GetKey() != "abc123" || in.GetFmt() != "http-720p" {
+		t.Fatalf("request %v", in)
+	}
+	srv.mu.Lock()
+	srv.reply, srv.err = nil, busyErr("platform_breaker", "600")
+	srv.mu.Unlock()
+	cdn.set(statusSource(403)) // the locator in memory refused: Locate again
+	if rec := serve(s, linkReq(http.MethodGet, id, "b.mp4", "bytes=0-0")); rec.Code != 424 ||
+		rec.Header().Get("X-Link-Error") != "busy" || rec.Header().Get("Retry-After") != "600" {
+		t.Fatalf("%d %q %q", rec.Code, rec.Header().Get("X-Link-Error"), rec.Header().Get("Retry-After"))
 	}
 }

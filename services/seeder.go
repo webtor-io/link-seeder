@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -202,9 +203,14 @@ func (s *LinkSeeder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if class := lr.prime(start, end, closed && end-start+1 <= exactMax); class != "" {
 			if class == classLocal {
 				s.refuse(w, id, http.StatusInternalServerError, "", nil)
-			} else {
-				s.refuse(w, id, statusOf(class), class, nil)
+				return
 			}
+			if class == classBusy {
+				if ra := s.locateRetry(id); ra > 0 { // Locate's busy holds that long
+					w.Header().Set("Retry-After", strconv.Itoa(ra))
+				}
+			}
+			s.refuse(w, id, statusOf(class), class, nil)
 			return
 		}
 	}
@@ -260,12 +266,13 @@ func (s *LinkSeeder) refuse(w http.ResponseWriter, id string, status int, class 
 }
 
 // refuse answers a read that is not served: X-Link-Error names the class, and
-// every 424 carries Retry-After so a player waits instead of hammering.
+// every 424 carries Retry-After so a player waits instead of hammering: 30
+// unless the caller set one.
 func refuse(w http.ResponseWriter, status int, class string) {
 	if class != "" {
 		w.Header().Set("X-Link-Error", class)
 	}
-	if status == http.StatusFailedDependency {
+	if status == http.StatusFailedDependency && w.Header().Get("Retry-After") == "" {
 		w.Header().Set("Retry-After", "30")
 	}
 	http.Error(w, http.StatusText(status), status)

@@ -3,11 +3,16 @@ package services
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	lrp "github.com/webtor-io/link-resolver/proto"
 	"github.com/webtor-io/torrent-store/links"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -18,10 +23,15 @@ import (
 // clipPage is the post of the clip mkClip describes.
 const clipPage = "https://video.example.org/p/abc123"
 
+// Over https: a locator's cookie never goes over http (ruling R2).
 const (
-	clipCDN  = "http://cdn.example.net/v/abc123.mp4?sig=s3cret" // https in production; the test sources are plain http
-	clipCDN2 = "http://cdn2.example.net/v/abc123.mp4?sig=s3cret2"
+	clipCDN  = "https://cdn.example.net/v/abc123.mp4?sig=s3cret"
+	clipCDN2 = "https://cdn2.example.net/v/abc123.mp4?sig=s3cret2"
 )
+
+const clipCookie = "sess=s3cret"
+
+var clipHeaders = map[string]string{"User-Agent": "Webtor/1 (+https://webtor.io)", "Referer": clipPage}
 
 // fakeResolver is link-resolver's Locate: it answers reply or err, records
 // each request, signals entered as a call comes in and, while hold is set,
@@ -130,4 +140,250 @@ func mkClip(t *testing.T, content []byte, etag, mtime string) (id string, desc [
 		t.Fatal(err)
 	}
 	return id, desc
+}
+
+// clipSeed is a seeder with one clip and its world: cdn and cdn2
+// (cdn.example.net, cdn2.example.net, over https) both serve data under the
+// clip's validator; res locates it at clipCDN with clipHeaders and clipCookie.
+type clipSeed struct {
+	s         *LinkSeeder
+	dataDir   string
+	id        string
+	data      []byte
+	descs     map[string][]byte // the store's: a test may swap the descriptor before the first read
+	cdn, cdn2 *swapSource
+	res       *fakeResolver
+}
+
+func seedClip(t *testing.T, data []byte, etag, mtime string) *clipSeed {
+	t.Helper()
+	id, desc := mkClip(t, data, etag, mtime)
+	c := &clipSeed{id: id, data: data, descs: map[string][]byte{id: desc},
+		cdn:  &swapSource{h: cdnSource(etag, srcMTime, data)},
+		cdn2: &swapSource{h: cdnSource(etag, srcMTime, data)},
+		res:  &fakeResolver{reply: locatorReply(clipCDN, clipHeaders, clipCookie)}}
+	c.s, c.dataDir, _ = newTestSeeder(t, map[string]http.Handler{"cdn.example.net:443": c.cdn, "cdn2.example.net:443": c.cdn2}, c.descs)
+	c.s.locate = c.res.locate
+	return c
+}
+
+func TestClipRead(t *testing.T) {
+	quietLog(t)
+	c := seedClip(t, fill(6<<20), srcETag, "")
+	for _, target := range []string{"?warmup", "?done"} {
+		r := httptest.NewRequest(http.MethodGet, "/"+c.id+"/b.mp4"+target, nil)
+		r.Header.Set("X-Info-Hash", c.id)
+		serve(c.s, r)
+	}
+	if rec := serve(c.s, linkReq(http.MethodHead, c.id, "b.mp4", "")); rec.Code != 200 || c.res.n() != 0 {
+		t.Fatalf("HEAD %d, %d Locates: HEAD, ?warmup and ?done locate nothing", rec.Code, c.res.n())
+	}
+	readAll(t, c.s, c.id, c.data) // chunk 0 with fp's tail, chunk 1
+	if c.res.n() != 1 {
+		t.Fatalf("%d Locates for one read, want 1", c.res.n())
+	}
+	in := c.res.reqs[0]
+	if fmt.Sprintln(in.GetPlat(), in.GetPage(), in.GetKey(), in.GetItem(), in.GetFmt()) != "example "+clipPage+" abc123 0 http-720p\n" {
+		t.Fatalf("Locate %v", in)
+	}
+	c.cdn.mu.Lock()
+	for _, h := range c.cdn.reqs {
+		if h.Get("Cookie") != clipCookie || h.Get("Referer") != clipPage || h.Get("User-Agent") != "Webtor/1 (+https://webtor.io)" {
+			t.Errorf("CDN request %v", h)
+		}
+	}
+	c.cdn.mu.Unlock()
+	if rec := serve(c.s, linkReq(http.MethodGet, c.id, "b.mp4", "bytes=0-0")); rec.Code != 206 || c.res.n() != 1 {
+		t.Fatalf("exact read %d, %d Locates", rec.Code, c.res.n())
+	}
+	// A read that starts past chunk 0 checks fp's edges (head and tail) through the locator too.
+	d := seedClip(t, fill(6<<20), srcETag, "")
+	if rec := serve(d.s, linkReq(http.MethodGet, d.id, "b.mp4", "bytes=4194304-")); rec.Code != 206 ||
+		!bytes.Equal(rec.Body.Bytes(), d.data[4<<20:]) || d.res.n() != 1 {
+		t.Fatalf("from chunk 1: %d, %d bytes, %d Locates", rec.Code, rec.Body.Len(), d.res.n())
+	}
+}
+
+func TestClipLocateCodes(t *testing.T) {
+	quietLog(t)
+	for _, c := range []struct {
+		name         string
+		reply        *lrp.LocateReply
+		err          error
+		code         int
+		class, retry string
+	}{
+		{"unavailable", refusalReply("unavailable"), nil, 404, "gone", ""},
+		{"no_format", refusalReply("no_format"), nil, 404, "changed", ""},
+		{"local", refusalReply("local"), nil, 404, "refused", ""},
+		{"off", refusalReply("off"), nil, 424, "off", "30"},
+		{"timeout", refusalReply("timeout"), nil, 424, "unreachable", "30"},
+		{"rate_limited", refusalReply("rate_limited"), nil, 424, "busy", "900"},
+		{"platform_breaker", nil, busyErr("platform_breaker", "600"), 424, "busy", "600"},
+		{"resolver down", nil, status.Error(codes.Unavailable, "down"), 424, "unreachable", "30"},
+	} {
+		for _, rng := range []string{"bytes=0-0", "bytes=0-"} {
+			t.Run(c.name+" "+rng, func(t *testing.T) {
+				s := seedClip(t, fill(1000), srcETag, "")
+				s.res.set(c.reply, c.err)
+				for range 2 {
+					rec := serve(s.s, linkReq(http.MethodGet, s.id, "b.mp4", rng))
+					if rec.Code != c.code || rec.Header().Get("X-Link-Error") != c.class || rec.Header().Get("Retry-After") != c.retry {
+						t.Fatalf("%d %q %q, want %d %q %q", rec.Code, rec.Header().Get("X-Link-Error"), rec.Header().Get("Retry-After"), c.code, c.class, c.retry)
+					}
+				}
+				if n := len(s.cdn.ranges()); n != 0 {
+					t.Fatalf("%d CDN requests", n)
+				}
+				if c.class == "busy" && s.res.n() != 1 {
+					t.Fatalf("%d Locates within the Retry-After, want 1", s.res.n())
+				}
+			})
+		}
+	}
+}
+
+// Review Focus 2.
+func TestClipLocatorRefresh(t *testing.T) {
+	quietLog(t)
+	warm := func(t *testing.T, size int) *clipSeed { // a locator in memory, its CDN then refusing it
+		c := seedClip(t, fill(size), srcETag, "")
+		if rec := serve(c.s, linkReq(http.MethodGet, c.id, "b.mp4", "bytes=0-0")); rec.Code != 206 {
+			t.Fatal(rec.Code)
+		}
+		c.res.set(locatorReply(clipCDN2, clipHeaders, clipCookie), nil)
+		return c
+	}
+	t.Run("an old locator refused, the next one serves", func(t *testing.T) {
+		for _, code := range []int{403, 404, 410, 401} {
+			c := warm(t, 6<<20)
+			c.cdn.set(statusSource(code))
+			readAll(t, c.s, c.id, c.data)
+			if c.res.n() != 2 {
+				t.Fatalf("%d: %d Locates, want 2", code, c.res.n())
+			}
+		}
+	})
+	t.Run("the next one refused too", func(t *testing.T) {
+		c := warm(t, 1000)
+		c.cdn.set(statusSource(403))
+		c.cdn2.set(statusSource(403))
+		if rec := serve(c.s, linkReq(http.MethodGet, c.id, "b.mp4", "")); rec.Code != 404 || rec.Header().Get("X-Link-Error") != "denied" || c.res.n() != 2 {
+			t.Fatalf("%d %q, %d Locates", rec.Code, rec.Header().Get("X-Link-Error"), c.res.n())
+		}
+	})
+	t.Run("a locator just located is not located again", func(t *testing.T) {
+		c := seedClip(t, fill(1000), srcETag, "")
+		c.cdn.set(statusSource(403))
+		if rec := serve(c.s, linkReq(http.MethodGet, c.id, "b.mp4", "")); rec.Code != 404 || c.res.n() != 1 {
+			t.Fatalf("%d, %d Locates", rec.Code, c.res.n())
+		}
+	})
+	t.Run("two readers, one refresh", func(t *testing.T) {
+		c := warm(t, 1000)
+		c.cdn.set(statusSource(403))
+		c.res.mu.Lock()
+		c.res.hold, c.res.entered = make(chan struct{}), make(chan struct{}, 4)
+		c.res.mu.Unlock()
+		release := sync.OnceFunc(func() { close(c.res.hold) })
+		t.Cleanup(release)
+		codes := make(chan int, 2)
+		for _, rng := range []string{"bytes=0-0", "bytes=1-1"} {
+			go func() { codes <- serve(c.s, linkReq(http.MethodGet, c.id, "b.mp4", rng)).Code }()
+		}
+		select {
+		case <-c.res.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("no refresh: neither reader located again")
+		}
+		time.Sleep(100 * time.Millisecond * raceSlowdown)
+		release()
+		if a, b := <-codes, <-codes; a != 206 || b != 206 || c.res.n() != 2 {
+			t.Fatalf("%d %d, %d Locates, want 206 206 and 2", a, b, c.res.n())
+		}
+	})
+	t.Run("expiry between chunks", func(t *testing.T) {
+		c := seedClip(t, fill(6<<20), srcETag, "")
+		clk := testClock(c.s)
+		if rec := serve(c.s, linkReq(http.MethodGet, c.id, "b.mp4", "bytes=0-4194303")); rec.Code != 206 || c.res.n() != 1 {
+			t.Fatal(rec.Code)
+		}
+		clk.Add(int64(locatorTTL))
+		c.res.set(locatorReply(clipCDN2, clipHeaders, clipCookie), nil)
+		rec := serve(c.s, linkReq(http.MethodGet, c.id, "b.mp4", "bytes=4194304-"))
+		if rec.Code != 206 || !bytes.Equal(rec.Body.Bytes(), c.data[4<<20:]) || c.res.n() != 2 ||
+			!slices.Equal(c.cdn2.ranges(), []string{"bytes=4194304-6291455"}) {
+			t.Fatalf("%d, %d Locates, cdn2 %q", rec.Code, c.res.n(), c.cdn2.ranges())
+		}
+	})
+}
+
+// A new locator of another version: the read is 404 changed and the ID's chunks go.
+func TestClipChanged(t *testing.T) {
+	quietLog(t)
+	lm := srcMTime.Format(http.TimeFormat)
+	data := fill(6 << 20)
+	for _, c := range []struct {
+		name, etag, mtime string
+		next              http.Handler     // cdn2, when the next locator is a locator
+		reply             *lrp.LocateReply // else the refusal
+	}{
+		{"other etag", srcETag, "", cdnSource(`"other"`, srcMTime, data), nil},
+		{"other length", srcETag, "", cdnSource(srcETag, srcMTime, fill(6<<20+1)), nil},
+		{"other last-modified", "", lm, cdnSource("", srcMTime.Add(time.Hour), data), nil},
+		{"no_format", srcETag, "", nil, refusalReply("no_format")},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := seedClip(t, data, c.etag, c.mtime)
+			clk := testClock(s.s)
+			readAll(t, s.s, s.id, data)
+			waitFetches(t, s.s)
+			clk.Add(int64(locatorTTL))
+			if c.reply != nil {
+				s.res.set(c.reply, nil)
+			} else {
+				s.res.set(locatorReply(clipCDN2, clipHeaders, clipCookie), nil)
+				s.cdn2.set(c.next)
+			}
+			rec := serve(s.s, linkReq(http.MethodGet, s.id, "b.mp4", ""))
+			if rec.Code != 404 || rec.Header().Get("X-Link-Error") != "changed" {
+				t.Fatalf("%d %q", rec.Code, rec.Header().Get("X-Link-Error"))
+			}
+			for name := range chunkSizes(t, linkDir(t, s.dataDir, s.id)) {
+				if strings.HasPrefix(name, vk8(t, s.s, s.id)+".") {
+					t.Fatalf("chunk %s left after changed", name)
+				}
+			}
+		})
+	}
+}
+
+func TestClipLogsNoLocator(t *testing.T) {
+	quietLog(t)
+	hook := logtest.NewGlobal()
+	defer hook.Reset()
+	c := seedClip(t, fill(6<<20), srcETag, "")
+	c.s.cache = cacheOff(t) // every read goes to the CDN
+	readAll(t, c.s, c.id, c.data)
+	c.cdn.set(statusSource(403))
+	c.res.set(locatorReply(clipCDN2, clipHeaders, clipCookie), nil)
+	readAll(t, c.s, c.id, c.data) // a refresh
+	c.cdn2.set(statusSource(403))
+	c.res.set(refusalReply("login"), nil)
+	serve(c.s, linkReq(http.MethodGet, c.id, "b.mp4", "bytes=0-0")) // a refusal
+	refusals := 0
+	for _, e := range hook.AllEntries() {
+		line := e.Message + fmt.Sprint(e.Data)
+		for _, secret := range []string{"s3cret", "/p/", "/v/", "sig="} {
+			if strings.Contains(line, secret) {
+				t.Errorf("log line carries %q: %s", secret, line)
+			}
+		}
+		if e.Message == "refused a clip locator" && e.Data["id"] == c.id && e.Data["class"] == "gone" && e.Data["refusal"] == "login" {
+			refusals++
+		}
+	}
+	if refusals != 1 {
+		t.Fatalf("%d lines of the refused locator, want 1", refusals)
+	}
 }

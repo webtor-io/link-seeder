@@ -172,6 +172,30 @@ func (s *LinkSeeder) runLocate(l *link, e *locEntry, run *locateRun) {
 	close(run.done)
 }
 
+// fetchLink is s.src.fetch of bytes [start, end] of l: of a file at its
+// address, of a clip at its locator (locatorOf). A CDN's gone or denied on
+// a locator not located during this call may be its expiry: it is located
+// once more and asked once more, and the second answer stands.
+func (s *LinkSeeder) fetchLink(ctx context.Context, kind string, l *link, start, end int64) (*http.Response, string) {
+	if l.Clip == nil {
+		return s.src.fetch(ctx, kind, l.Src, start, end)
+	}
+	var stale *locator
+	for {
+		loc, located, class := s.locatorOf(ctx, l, stale)
+		if class != "" {
+			return nil, class
+		}
+		src := l.Src
+		src.URL, src.Loc = loc.url, loc
+		resp, class := s.src.fetch(ctx, kind, src, start, end)
+		if class != classGone && class != classDenied || located || stale != nil {
+			return resp, class
+		}
+		stale = loc
+	}
+}
+
 // locateRetry is the seconds, rounded up, until id may be located again
 // after Locate answered busy; 0: none.
 func (s *LinkSeeder) locateRetry(id string) int {

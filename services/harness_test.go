@@ -3,11 +3,14 @@ package services
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -97,9 +100,9 @@ func (m *mediaSource) seen() []string {
 	return append([]string(nil), m.ranges...)
 }
 
-// newTestSeeder is a seeder whose sources are routes (host:port → handler)
-// and whose store holds descs (ID → descriptor; NotFound otherwise). pulls
-// counts the store's PullLink calls.
+// newTestSeeder is a seeder whose sources are routes (host:port → handler;
+// a host:443 is served over TLS) and whose store holds descs (ID →
+// descriptor; NotFound otherwise). pulls counts the store's PullLink calls.
 func newTestSeeder(t *testing.T, routes map[string]http.Handler, descs map[string][]byte) (s *LinkSeeder, dataDir string, pulls *atomic.Int64) {
 	t.Helper()
 	dataDir = t.TempDir()
@@ -112,14 +115,26 @@ func newTestSeeder(t *testing.T, routes map[string]http.Handler, descs map[strin
 		}
 	})
 	addrs := map[string]string{}
+	var roots *x509.CertPool
 	for host, h := range routes {
-		srv := httptest.NewServer(h)
+		newServer := httptest.NewServer
+		if strings.HasSuffix(host, ":443") {
+			newServer = httptest.NewTLSServer
+		}
+		srv := newServer(h)
 		t.Cleanup(srv.Close)
 		addrs[host] = srv.Listener.Addr().String()
+		if srv.TLS != nil {
+			roots = srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+		}
 	}
 	var dialed []string
 	var mu sync.Mutex
 	src := newSourceClient(nil, nil, false, routedDial(addrs, &dialed, &mu))
+	if roots != nil {
+		// Every test server has one certificate, of loopback, not of the routed hosts.
+		src.http.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: roots, ServerName: "127.0.0.1"}
+	}
 	lsm := newLinkStoreMap(linkStoreTTL)
 	pulls = new(atomic.Int64)
 	lsm.pull = func(_ context.Context, id string) ([]byte, error) {
