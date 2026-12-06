@@ -130,7 +130,7 @@ func newTestSeeder(t *testing.T, routes map[string]http.Handler, descs map[strin
 		return nil, status.Error(codes.NotFound, "no link")
 	}
 	c := testContext(t, filepath.Join(dataDir, testShards))
-	s, err := NewLinkSeeder(c, NewTouchMap(c), lsm, src, nil)
+	s, err := NewLinkSeeder(c, NewTouchMap(c), lsm, src, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

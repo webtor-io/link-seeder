@@ -153,7 +153,7 @@ func TestMetricsOnEvents(t *testing.T) {
 	// A pod that came up since: its memory has no writer of the chunks, and
 	// the source is asked once whether the version stands.
 	c := testContext(t, filepath.Join(dataDir, testShards))
-	s2, err := NewLinkSeeder(c, NewTouchMap(c), s.lsm, s.src, nil)
+	s2, err := NewLinkSeeder(c, NewTouchMap(c), s.lsm, s.src, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

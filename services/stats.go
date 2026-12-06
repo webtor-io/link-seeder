@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -204,7 +203,7 @@ func (s *LinkSeeder) frameOf(e *linkStat) statFrame {
 		f.Source.CheckedAt = e.answerAt.Unix()
 	}
 	if e.l != nil {
-		f.Total, f.Source.Host = e.l.Src.Size, hostOf(e.l)
+		f.Total, f.Source.Host = e.l.Src.Size, e.l.Host
 	}
 	if e.store != "" {
 		f.Source.State = e.store
@@ -229,7 +228,10 @@ func (s *LinkSeeder) frameOf(e *linkStat) statFrame {
 // 16 a site) and the IDs with a stream open; a ceiling of their own if
 // kind="watch" on stage shows them taking slots from reads.
 func (s *LinkSeeder) watchCheck(l *link) {
-	if !s.src.slots.free(links.Site(hostOf(l))) {
+	if l.Clip != nil {
+		return // ?stats never locates: a clip's source is the CDN its locator names
+	}
+	if !s.src.slots.free(links.Site(l.Host)) {
 		return
 	}
 	s.mu.Lock()
@@ -250,15 +252,6 @@ func (s *LinkSeeder) watchCheck(l *link) {
 		delete(s.watching, l.ID)
 		s.mu.Unlock()
 	}()
-}
-
-// hostOf is the host of l's source.
-func hostOf(l *link) string {
-	u, err := url.Parse(l.Src.URL)
-	if err != nil {
-		return ""
-	}
-	return u.Hostname()
 }
 
 // cached is l's chunks on the node's disk a read would take: of l's

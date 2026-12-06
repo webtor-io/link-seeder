@@ -98,7 +98,7 @@ func TestVerdictCodes(t *testing.T) {
 		{name: "InvalidArgument (the store's own Verify)", err: status.Error(codes.InvalidArgument, "descriptor"), code: 404, class: "refused"},
 		{name: "descriptor of another src", desc: other, code: 404, class: "refused"},
 		{name: `"v":2`, desc: bytes.Replace(desc, []byte(`"v":1`), []byte(`"v":2`), 1), code: 424, class: "off", ra: "30"},
-		{name: `"k":"clip"`, desc: bytes.Replace(desc, []byte(`"k":"direct"`), []byte(`"k":"clip"`), 1), code: 424, class: "off", ra: "30"},
+		{name: "k of a later build", desc: bytes.Replace(desc, []byte(`"k":"direct"`), []byte(`"k":"next"`), 1), code: 424, class: "off", ra: "30"},
 		{name: "lsm == nil", noStore: true, code: 424, class: "off", ra: "30"},
 	}
 	for _, c := range rows {

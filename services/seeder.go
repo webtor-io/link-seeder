@@ -13,6 +13,7 @@ import (
 
 	log "github.com/sirupsen/logrus"
 	"github.com/urfave/cli"
+	lrp "github.com/webtor-io/link-resolver/proto"
 	"github.com/webtor-io/torrent-store/links"
 )
 
@@ -54,6 +55,9 @@ type LinkSeeder struct {
 	lsm          *LinkStoreMap // nil: every read is 424 off
 	src          *sourceClient
 	cache        *cacheSwitch
+	// locate is Locate of the node's link-resolver; nil: every clip read is
+	// 424 off.
+	locate       func(ctx context.Context, in *lrp.LocateRequest) (*lrp.LocateReply, error)
 	budget       int64 // bytes of chunks one ID keeps on disk; 0: no ceiling
 	busyPerID    int
 	chunkTimeout time.Duration
@@ -80,12 +84,12 @@ type LinkSeeder struct {
 	stats   map[string]*linkStat // by ID, while a stats stream of it is open
 }
 
-func NewLinkSeeder(c *cli.Context, tom *TouchMap, lsm *LinkStoreMap, src *sourceClient, cache *cacheSwitch) (*LinkSeeder, error) {
+func NewLinkSeeder(c *cli.Context, tom *TouchMap, lsm *LinkStoreMap, src *sourceClient, cache *cacheSwitch, lr *LinkResolver) (*LinkSeeder, error) {
 	budget, err := cacheBudget(c.String(CacheBudgetFlag))
 	if err != nil {
 		return nil, err
 	}
-	return &LinkSeeder{
+	s := &LinkSeeder{
 		tom:          tom,
 		stallTimeout: c.Duration(StreamStallTimeoutFlag),
 		lsm:          lsm,
@@ -108,7 +112,11 @@ func NewLinkSeeder(c *cli.Context, tom *TouchMap, lsm *LinkStoreMap, src *source
 		writers:      map[string]writer{},
 		stats:        map[string]*linkStat{},
 		hot:          newHotBytes(mt.hotBytes),
-	}, nil
+	}
+	if lr != nil { // a method value of a nil *LinkResolver is not a nil func
+		s.locate = lr.Locate
+	}
+	return s, nil
 }
 
 func (s *LinkSeeder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -148,6 +156,10 @@ func (s *LinkSeeder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		status, class := verdictOf(err)
 		s.refuse(w, id, status, class, err)
+		return
+	}
+	if l.Clip != nil && s.locate == nil {
+		s.refuse(w, id, http.StatusFailedDependency, classOff, nil)
 		return
 	}
 	// THP sends the decoded path (torrent-web-seeder 8715643

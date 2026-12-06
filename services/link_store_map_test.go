@@ -86,13 +86,72 @@ func TestNewLink(t *testing.T) {
 				t.Fatal(err)
 			}
 			d, _ := links.Parse(desc)
-			want := link{ID: id, Name: "b.mp4", Type: "video/mp4", FP: d.FP,
+			want := link{ID: id, Name: "b.mp4", Type: "video/mp4", Host: "files.example.org", FP: d.FP,
 				VK8: links.VersionKey(1000, links.Validator(c.etag, c.mtime), "video/mp4")[:8],
 				Src: source{URL: srcURL, Size: 1000, ETag: c.wantETag, MTime: c.mtime}, NoStore: c.noStore, MaxAge: c.maxAge}
 			if *l != want {
 				t.Fatalf("link %+v\nwant %+v", *l, want)
 			}
 		})
+	}
+}
+
+// Contract §2.4, byte for byte; the store's TestClipKeyVector holds the same.
+const (
+	fpABC   = "53dff1494e925cbbd0fde98aa217f8f217611de69253f53d6fc9a488e25a765a"
+	clipAID = "a71016d62482a5939f139a2e6119b74b34ee2998"
+	clipBID = "a71016d6248214a26415ee5f83954927482b2d92"
+	clipA   = `{"v":1,"k":"clip","sk":"8807970d6046f5f17e315c31eb29343685980bb2","plat":"example","key":"abc123","page":"https://video.example.org/p/abc123","fmt":"http-720p","size":12582912,"type":"video/mp4","name":"Launch.mp4","etag":"\"5f3a\"","fp":"` + fpABC + `"}`
+	clipB   = `{"v":1,"k":"clip","sk":"d1ae0d4a65da7773fd800cb220678c55093d333d","plat":"example","key":"c1/42","item":2,"page":"https://example.net/c1/42","fmt":"hd","size":734003,"type":"video/mp4","name":"c1 42.mp4","desc":"a post","mtime":"Tue, 03 Nov 2026 10:00:00 GMT","fp":"` + fpABC + `"}`
+)
+
+func TestClipKeyVector(t *testing.T) {
+	for _, c := range []struct {
+		plat, key      string
+		item           int
+		size           int64
+		validator, fmt string
+		sk, vk, id     string
+	}{
+		{"example", "abc123", 0, 12582912, `"5f3a"`, "http-720p", "8807970d6046f5f17e315c31eb29343685980bb2", "d1c44ab4826d075a18130ea6e1dc42811f874c8a", clipAID},
+		{"example", "c1/42", 2, 734003, "Tue, 03 Nov 2026 10:00:00 GMT", "hd", "d1ae0d4a65da7773fd800cb220678c55093d333d", "d5147cc1bf2fd645f81bace91c4996b3e1a57b2c", clipBID},
+	} {
+		sk, vk := links.ClipKey(c.plat, c.key, c.item), links.VersionKey(c.size, c.validator, c.fmt)
+		if sk != c.sk || vk != c.vk || links.ID(sk, vk) != c.id {
+			t.Errorf("%s/%s/%d: sk %s vk %s id %s", c.plat, c.key, c.item, sk, vk, links.ID(sk, vk))
+		}
+	}
+}
+
+func TestNewLinkClip(t *testing.T) {
+	for _, c := range []struct {
+		name, id, desc string
+		want           link
+		clip           clipRef
+	}{
+		{"strong etag", clipAID, clipA,
+			link{ID: clipAID, Name: "Launch.mp4", Type: "video/mp4", Host: "video.example.org", VK8: "d1c44ab4", FP: fpABC,
+				Src: source{Size: 12582912, ETag: `"5f3a"`}},
+			clipRef{Plat: "example", Page: "https://video.example.org/p/abc123", Key: "abc123", Fmt: "http-720p"}},
+		{"last-modified, item 2", clipBID, clipB,
+			link{ID: clipBID, Name: "c1 42.mp4", Type: "video/mp4", Host: "example.net", VK8: "d5147cc1", FP: fpABC,
+				Src: source{Size: 734003, MTime: "Tue, 03 Nov 2026 10:00:00 GMT"}},
+			clipRef{Plat: "example", Page: "https://example.net/c1/42", Key: "c1/42", Item: 2, Fmt: "hd"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			l, err := newLink(c.id, []byte(c.desc))
+			if err != nil || l.Clip == nil || *l.Clip != c.clip {
+				t.Fatalf("%v, clip %+v", err, l)
+			}
+			got := *l
+			got.Clip = nil
+			if got != c.want {
+				t.Fatalf("link %+v\nwant %+v", got, c.want)
+			}
+		})
+	}
+	if _, err := newLink(clipBID, []byte(clipA)); !errors.Is(err, errLinkMismatch) {
+		t.Fatalf("a clip under another ID: %v", err)
 	}
 }
 
