@@ -208,3 +208,18 @@ func TestSweepLocators(t *testing.T) {
 		t.Fatalf("left %v", k)
 	}
 }
+
+// A check refused on loc1 leaves loc2, which a reader's refresh stored meanwhile.
+func TestDropLocator(t *testing.T) {
+	s, _, _ := newTestSeeder(t, nil, nil)
+	loc1, loc2 := &locator{at: s.now()}, &locator{at: s.now()}
+	s.locs[lsID] = &locEntry{loc: loc2}
+	s.dropLocator(lsID, loc1)
+	if s.peekLocator(lsID) != loc2 {
+		t.Fatal("the newer locator was dropped")
+	}
+	s.dropLocator(lsID, loc2)
+	if s.peekLocator(lsID) != nil {
+		t.Fatal("not dropped")
+	}
+}
