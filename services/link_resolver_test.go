@@ -107,7 +107,12 @@ func TestClipOffWithoutResolver(t *testing.T) {
 	defer s.closeStat(id)
 	f := s.frameOf(e)
 	s.checks.Wait()
-	if f.Source.Host != "video.example.org" || f.Total != 1000 || f.Source.State != "" || len(cdn.ranges()) != 0 {
-		t.Fatalf("frame %+v, %d CDN requests", f, len(cdn.ranges()))
+	if f.Source.Host != "video.example.org" || f.Total != 1000 || f.Source.State != "" {
+		t.Fatalf("frame %+v", f)
+	}
+	// No CDN route names a clip (its Src.URL is ""), so asking anyone shows
+	// as an answer kept: without watchCheck's rule, "refused" on every clip.
+	if st, at := s.lastAnswer(id); !at.IsZero() {
+		t.Fatalf("the stats stream asked the source: %q at %v", st, at)
 	}
 }
