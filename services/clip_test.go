@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -469,6 +470,73 @@ func TestClipChunks(t *testing.T) {
 		s.res.set(refusalReply("unavailable"), nil)
 		if rec := serve(s.s, linkReq(http.MethodGet, s.id, "b.mp4", "")); rec.Code != 404 || rec.Header().Get("X-Link-Error") != "gone" || chunks(t, s) != 0 {
 			t.Fatalf("%d %q, %d chunks", rec.Code, rec.Header().Get("X-Link-Error"), chunks(t, s))
+		}
+	})
+}
+
+func TestClipStats(t *testing.T) {
+	quietLog(t)
+	t.Run("no locator: five minutes, no Locate", func(t *testing.T) { // Review Focus 1
+		c := seedClip(t, fill(1000), srcETag, "")
+		clk := testClock(c.s)
+		e := c.s.openStat(c.id)
+		defer c.s.closeStat(c.id)
+		var f statFrame
+		for range 300 {
+			f = tick(c.s, clk, e, time.Second)
+		}
+		if c.res.n() != 0 || len(c.cdn.ranges()) != 0 || f.Source.Host != "video.example.org" || f.Total != 1000 || f.Source.State != "" {
+			t.Fatalf("%d Locates, %d CDN requests, frame %+v", c.res.n(), len(c.cdn.ranges()), f)
+		}
+	})
+	t.Run("a locator in memory is checked at its CDN", func(t *testing.T) {
+		c := seedClip(t, fill(1000), srcETag, "")
+		clk := testClock(c.s)
+		t0 := c.s.now()
+		readAll(t, c.s, c.id, c.data)
+		e := c.s.openStat(c.id)
+		defer c.s.closeStat(c.id)
+		n := len(c.cdn.ranges())
+		tick(c.s, clk, e, confirmEvery)
+		f := tick(c.s, clk, e, time.Second)
+		if c.res.n() != 1 || !slices.Equal(c.cdn.ranges()[n:], []string{"bytes=0-0"}) || f.Source.State != "ok" || f.Source.CheckedAt != t0.Add(confirmEvery).Unix() {
+			t.Fatalf("%d Locates, CDN %q, frame %+v", c.res.n(), c.cdn.ranges()[n:], f.Source)
+		}
+	})
+	t.Run("the CDN refuses the locator in memory", func(t *testing.T) {
+		c := seedClip(t, fill(1000), srcETag, "")
+		clk := testClock(c.s)
+		t0 := c.s.now()
+		readAll(t, c.s, c.id, c.data)
+		waitFetches(t, c.s)
+		before := chunkSizes(t, linkDir(t, c.dataDir, c.id))
+		c.cdn.set(statusSource(403))
+		e := c.s.openStat(c.id)
+		defer c.s.closeStat(c.id)
+		tick(c.s, clk, e, confirmEvery)
+		f := tick(c.s, clk, e, time.Second)
+		if f.Source.State != "ok" || f.Source.CheckedAt != t0.Unix() || c.s.peekLocator(c.id) != nil || c.res.n() != 1 ||
+			!maps.Equal(chunkSizes(t, linkDir(t, c.dataDir, c.id)), before) {
+			t.Fatalf("frame %+v, locator kept %v, %d Locates: an old locator's refusal is no answer about the clip",
+				f.Source, c.s.peekLocator(c.id) != nil, c.res.n())
+		}
+		n := len(c.cdn.ranges())
+		tick(c.s, clk, e, confirmEvery)
+		if len(c.cdn.ranges()) != n || c.res.n() != 1 {
+			t.Fatal("checked again without a locator")
+		}
+	})
+	t.Run("past locatorTTL the checks stop", func(t *testing.T) {
+		c := seedClip(t, fill(1000), srcETag, "")
+		clk := testClock(c.s)
+		readAll(t, c.s, c.id, c.data)
+		e := c.s.openStat(c.id)
+		defer c.s.closeStat(c.id)
+		n := len(c.cdn.ranges())
+		tick(c.s, clk, e, locatorTTL)
+		tick(c.s, clk, e, time.Second)
+		if len(c.cdn.ranges()) != n || c.res.n() != 1 {
+			t.Fatalf("%d CDN requests, %d Locates after locatorTTL", len(c.cdn.ranges())-n, c.res.n())
 		}
 	})
 }

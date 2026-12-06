@@ -35,6 +35,11 @@ var locateClasses = map[string]string{
 	"rate_limited": classBusy, "refused": classBusy,
 }
 
+// classStale is a stats check of a clip that asked no one: no live locator
+// in memory, or its CDN refused the one there, which is then dropped. Never
+// an X-Link-Error, never kept.
+const classStale = "stale"
+
 // locator is where a clip's bytes are served now: Locate's answer. Never logged.
 type locator struct {
 	url    string
@@ -172,13 +177,49 @@ func (s *LinkSeeder) runLocate(l *link, e *locEntry, run *locateRun) {
 	close(run.done)
 }
 
+// peekLocator is id's locator in memory younger than locatorTTL, or nil; it never locates.
+func (s *LinkSeeder) peekLocator(id string) *locator {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.locs[id]; e != nil && e.loc != nil && s.now().Sub(e.loc.at) < locatorTTL {
+		return e.loc
+	}
+	return nil
+}
+
+// dropLocator forgets loc if it is still id's.
+func (s *LinkSeeder) dropLocator(id string, loc *locator) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.locs[id]; e != nil && e.loc == loc {
+		e.loc = nil
+	}
+}
+
 // fetchLink is s.src.fetch of bytes [start, end] of l: of a file at its
 // address, of a clip at its locator (locatorOf). A CDN's gone or denied on
 // a locator not located during this call may be its expiry: it is located
-// once more and asked once more, and the second answer stands.
+// once more and asked once more, and the second answer stands. A stats
+// stream's check (watch) of a clip never locates: it asks the CDN of the
+// locator in memory (peekLocator), and is stale without one or when that
+// CDN answers gone or denied, which drops the locator.
 func (s *LinkSeeder) fetchLink(ctx context.Context, kind string, l *link, start, end int64) (*http.Response, string) {
 	if l.Clip == nil {
 		return s.src.fetch(ctx, kind, l.Src, start, end)
+	}
+	if kind == "watch" {
+		loc := s.peekLocator(l.ID)
+		if loc == nil {
+			return nil, classStale
+		}
+		src := l.Src
+		src.URL, src.Loc = loc.url, loc
+		resp, class := s.src.fetch(ctx, kind, src, start, end)
+		if class == classGone || class == classDenied {
+			s.dropLocator(l.ID, loc)
+			return nil, classStale
+		}
+		return resp, class
 	}
 	var stale *locator
 	for {

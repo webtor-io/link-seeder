@@ -38,9 +38,13 @@ func (s *LinkSeeder) confirm(ctx context.Context, l *link, dir string) string {
 
 // askVersion asks l's source whether its version stands (a conditional
 // bytes=0-0, the body closed unread), keeps the answer and returns its
-// class; kind labels the request.
+// class; kind labels the request. stale, a clip's check that asked no one
+// about the clip, is not kept.
 func (s *LinkSeeder) askVersion(ctx context.Context, kind string, l *link, dir string) string {
 	resp, class := s.fetchLink(ctx, kind, l, 0, 0)
+	if class == classStale {
+		return class
+	}
 	if class == "" {
 		_ = resp.Body.Close()
 	}

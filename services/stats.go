@@ -223,15 +223,22 @@ func (s *LinkSeeder) frameOf(e *linkStat) statFrame {
 // watchCheck starts a stats stream's check of l's source, counted kind
 // watch, on a deadline of its own (s.chunkTimeout, as fpChecked's): unless
 // one is in progress on the pod, whichever stream started it, or no slot of
-// the pod or l's site is free (the check waits, the state stays).
+// the pod or l's site is free (the check waits, the state stays). A clip's
+// source is the CDN of its locator in memory, and without one the state
+// stays too: ?stats never locates.
 // ponytail: checks at once on a pod are bounded only by the slots (64 a pod,
 // 16 a site) and the IDs with a stream open; a ceiling of their own if
 // kind="watch" on stage shows them taking slots from reads.
 func (s *LinkSeeder) watchCheck(l *link) {
+	site := links.Site(l.Host)
 	if l.Clip != nil {
-		return // ?stats never locates: a clip's source is the CDN its locator names
+		loc := s.peekLocator(l.ID)
+		if loc == nil {
+			return
+		}
+		site = links.Site(loc.host)
 	}
-	if !s.src.slots.free(links.Site(l.Host)) {
+	if !s.src.slots.free(site) {
 		return
 	}
 	s.mu.Lock()
