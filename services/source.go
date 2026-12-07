@@ -314,10 +314,17 @@ func (b slotBody) Close() error {
 
 // judge is the class of an answer that is not a redirect: "" for a 206 of
 // exactly [start, end] of a file of src.Size under src's validator; of a
-// Whole src, for a 206 of all of an object of at most end+1 bytes from start.
+// Whole src, for a 206 of all of an object of at most end+1 bytes from start,
+// or a 200 (Range ignored) that says no more than end+1 bytes or no length:
+// its reader caps the body at end+1 bytes.
 func judge(resp *http.Response, src source, start, end int64) string {
 	switch code := resp.StatusCode; {
 	case code == http.StatusPartialContent:
+	case code == http.StatusOK && src.Whole:
+		if resp.ContentLength > end+1 {
+			return classNoRange
+		}
+		return ""
 	case code == http.StatusPreconditionFailed, code == http.StatusRequestedRangeNotSatisfiable:
 		return classChanged
 	case code == http.StatusNotFound, code == http.StatusGone:

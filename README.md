@@ -217,8 +217,10 @@ CDN address that the link-resolver of this node makes on request.
   host denials apply) and takes no `enter()` slot. The picture is read with
   the source client (every hop judged, https only, at most 5 redirects, no
   cookie and none of the locator's headers, `Webtor/1 (+https://webtor.io)`,
-  15 s), as `Range: bytes=0-1048575`: only a `206` of the whole object, of
-  at most 1 MiB, is taken, of any version. Its type is read from its first
+  15 s), as `Range: bytes=0-1048575`: only the whole object, of at most
+  1 MiB, is taken, of any version: a `206` of all of it, or a `200` (a
+  server that ignores `Range`) whose `Content-Length`, if any, is at most
+  1 MiB; a body past 1 MiB is refused. Its type is read from its first
   bytes: `image/jpeg`, `image/png` or `image/webp`. Answer: `200` with that
   `Content-Type`, `X-Content-Type-Options: nosniff`, `Cache-Control:
   no-store` (`HEAD` without the body); `404` for no `thumb`, `Locate`'s

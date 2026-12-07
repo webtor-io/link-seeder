@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -60,39 +61,72 @@ func partialBody(cr string, body []byte) http.Handler {
 	})
 }
 
-// A picture is taken whole, of any version, up to end+1 bytes.
+// fullBody answers 200 with body, whatever was asked: with its
+// Content-Length if cl, else chunked once past the server's buffer.
+func fullBody(body []byte, cl bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if cl {
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+	})
+}
+
+// A picture is taken whole, of any version, up to end+1 bytes; a 200 of a
+// server that ignores Range too, unless it says it is larger.
 func TestJudgeWhole(t *testing.T) {
 	src := source{URL: posterThumb, Whole: true}
+	header := func(cr string) http.Header {
+		return http.Header{"Content-Range": {cr}, "ETag": {`"other"`}, "Last-Modified": {srcMTime.Format(http.TimeFormat)}}
+	}
 	for _, c := range []struct {
 		name, cr string
 		code     int
+		cl       int64 // -1: no Content-Length
 		want     string
 	}{
-		{"whole", "bytes 0-6833/6834", 206, ""},
-		{"1 MiB", "bytes 0-1048575/1048576", 206, ""},
-		{"its first MiB", "bytes 0-1048575/2000000", 206, classNoRange},
-		{"more than asked", "bytes 0-1048576/1048577", 206, classNoRange},
-		{"a part", "bytes 0-99/500", 206, classNoRange},
-		{"not from 0", "bytes 1-6833/6834", 206, classNoRange},
-		{"unknown total", "bytes 0-6833/*", 206, classNoRange},
-		{"200", "", 200, classNoRange},
+		{"whole", "bytes 0-6833/6834", 206, 6834, ""},
+		{"1 MiB", "bytes 0-1048575/1048576", 206, 1048576, ""},
+		{"its first MiB", "bytes 0-1048575/2000000", 206, 1048576, classNoRange},
+		{"more than asked", "bytes 0-1048576/1048577", 206, 1048577, classNoRange},
+		{"a part", "bytes 0-99/500", 206, 100, classNoRange},
+		{"not from 0", "bytes 1-6833/6834", 206, 6833, classNoRange},
+		{"unknown total", "bytes 0-6833/*", 206, 6834, classNoRange},
+		{"200", "", 200, 6834, ""},
+		{"200 of 1 MiB", "", 200, 1048576, ""},
+		{"200 larger than asked", "", 200, 2000000, classNoRange},
+		{"200 of no length", "", 200, -1, ""},
 	} {
-		resp := &http.Response{StatusCode: c.code, Header: http.Header{
-			"Content-Range": {c.cr}, "ETag": {`"other"`}, "Last-Modified": {srcMTime.Format(http.TimeFormat)}}}
+		resp := &http.Response{StatusCode: c.code, ContentLength: c.cl, Header: header(c.cr)}
 		if got := judge(resp, src, 0, 1<<20-1); got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
+	}
+	// A file's 200 is never its range, even all of it under its validator.
+	resp := &http.Response{StatusCode: 200, ContentLength: 1 << 20, Header: header("")}
+	file := source{URL: posterThumb, Size: 1 << 20, ETag: `"other"`}
+	if got := judge(resp, file, 0, 1<<20-1); got != classNoRange {
+		t.Errorf("a file's 200: %q, want %q", got, classNoRange)
 	}
 }
 
 func TestPoster(t *testing.T) {
 	quietLog(t)
-	for _, c := range []struct{ name, sig, typ string }{
-		{"jpeg", jpegSig, "image/jpeg"}, {"png", pngSig, "image/png"}, {"webp", webpSig, "image/webp"},
+	for _, c := range []struct {
+		name, sig, typ string
+		ignoreRange    bool // the picture's server answers 200 with all of it
+	}{
+		{"jpeg", jpegSig, "image/jpeg", false}, {"png", pngSig, "image/png", false}, {"webp", webpSig, "image/webp", false},
+		{"Range ignored", jpegSig, "image/jpeg", true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			img := picture(c.sig, 6834)
-			s := seedPoster(t, cdnSource(`"v1"`, srcMTime, img))
+			cdn := cdnSource(`"v1"`, srcMTime, img)
+			if c.ignoreRange {
+				cdn = fullBody(img, true)
+			}
+			s := seedPoster(t, cdn)
 			rec := serve(s.s, posterReq(http.MethodGet, s.id))
 			if rec.Code != 200 || !bytes.Equal(rec.Body.Bytes(), img) {
 				t.Fatalf("%d, %d bytes", rec.Code, rec.Body.Len())
@@ -132,6 +166,7 @@ func TestPoster(t *testing.T) {
 		{"404", posterReply(posterThumb), statusSource(404), 404, classGone, ""},
 		{"403", posterReply(posterThumb), statusSource(403), 404, classDenied, ""},
 		{"503", posterReply(posterThumb), statusSource(503), 424, classUnreachable, "30"},
+		{"200 of 1 MiB and a byte, no length", posterReply(posterThumb), fullBody(picture(jpegSig, posterMax+1), false), 404, classNoRange, ""},
 		{"429", posterReply(posterThumb), statusSource(429), 424, classBusy, "30"},
 		{"Locate busy", refusalReply("rate_limited"), nil, 424, classBusy, "900"},
 		{"Locate gone", refusalReply("unavailable"), nil, 404, classGone, ""},

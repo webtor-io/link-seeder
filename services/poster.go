@@ -48,7 +48,7 @@ func (p *posterOnce) read(ctx context.Context, src *sourceClient, thumb string) 
 		switch {
 		case err != nil:
 			class = classUnreachable
-		case len(body) > posterMax: // more than its Content-Range said
+		case len(body) > posterMax: // past its Content-Range, or a 200 of no length
 			class = classNoRange
 		case !slices.Contains(posterTypes, p.typ):
 			class = classRefused
