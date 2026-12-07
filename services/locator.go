@@ -58,6 +58,8 @@ type locator struct {
 	header http.Header // locatorHeaders only, canonical keys
 	cookie string      // the Cookie header for host; "" none
 	at     time.Time   // when Locate answered
+	thumb  string      // the post's picture; "" none
+	poster *posterOnce // poster.jpg read through thumb, once
 }
 
 // locEntry is a clip's locator state on the pod, by ID, under s.mu.
@@ -112,7 +114,8 @@ func locateAnswer(reply *lrp.LocateReply, err error, now time.Time) (loc *locato
 			h.Set(k, v)
 		}
 	}
-	return &locator{url: l.GetUrl(), host: u.Hostname(), header: h, cookie: l.GetCookie(), at: now}, "", 0
+	return &locator{url: l.GetUrl(), host: u.Hostname(), header: h, cookie: l.GetCookie(), at: now,
+		thumb: l.GetThumb(), poster: new(posterOnce)}, "", 0
 }
 
 // busyRetry is retry_after of the resolver's busy: whole seconds up to

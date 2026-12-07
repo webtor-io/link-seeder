@@ -24,6 +24,7 @@ In this order:
 | `?warmup` | `200 text/event-stream`, no frames, no verdict |
 | not `GET` or `HEAD` | `405` |
 | verdict refused (table below) | its code |
+| `poster.jpg` of a clip | its post's picture (Clips, below) |
 | path other than the descriptor's `name` (THP sends the path decoded) | `404` |
 | over 200 answers of the ID in progress on the pod | `503`, `X-Seeder-Reason: busy` |
 | `HEAD` | `200` from the descriptor (length, type), no source request |
@@ -211,7 +212,28 @@ CDN address that the link-resolver of this node makes on request.
   `gone`, `changed`, `off`, `denied` and `refused` for 60 s, `unreachable` for
   30 s, `busy` until its `Retry-After`. Each call is an engine run that spends
   the platform's budget.
-- `Locate` is never called for `?stats`, `?warmup`, `?done` or `HEAD`. A `?stats`
+- `GET` or `HEAD /<ID>/poster.jpg` of a clip is its post's picture, the
+  locator's `thumb`. It comes after the store's verdict (ban, stoplist and
+  host denials apply) and takes no `enter()` slot. The picture is read with
+  the source client (every hop judged, https only, at most 5 redirects, no
+  cookie and none of the locator's headers, `Webtor/1 (+https://webtor.io)`,
+  15 s), as `Range: bytes=0-1048575`: only a `206` of the whole object, of
+  at most 1 MiB, is taken, of any version. Its type is read from its first
+  bytes: `image/jpeg`, `image/png` or `image/webp`. Answer: `200` with that
+  `Content-Type`, `X-Content-Type-Options: nosniff`, `Cache-Control:
+  no-store` (`HEAD` without the body); `404` for no `thumb`, `Locate`'s
+  `gone`/`changed`/`refused`/`denied`, the picture's 4xx, a bad redirect, a
+  denied host, an answer that is not the whole picture or not one of the
+  three types; `424` with `Retry-After` for `Locate`'s `busy`, `unreachable`
+  or `off`, and the picture's 5xx, 429, timeout or no free slot. The picture
+  or its refusal is kept on the locator: one read per locator (30 min). It
+  uses the locator in memory or locates as a read does, and never locates
+  again nor drops the locator on the picture's refusal. The `thumb` address
+  is never logged nor sent anywhere: the refusal line names its host. A
+  link's own file is never named `poster.jpg` (a name ends in its media
+  type's extension).
+- `Locate` is never called for `?stats`, `?warmup`, `?done` or `HEAD` of the
+  file (it is for `HEAD` of `poster.jpg`, which needs the picture). A `?stats`
   check asks the source only through a locator already in memory. That
   locator's `gone` or `denied` may be its expiry: the locator is dropped and
   the answer is not taken for the clip's state. Any other answer is taken for
@@ -299,7 +321,7 @@ All `link_seeder_*` series with known labels start at 0:
 else `ok`, `not_found`, `overloaded`, `method`, `error` for a failure of the
 pod's disk; a `?stats` stream and `?warmup` count in none),
 `upstream_requests_total{kind,outcome}` (`chunk`, `exact`, `check`, `head`,
-`tail`, `watch`), `bytes_total{dir,from,viewer}` (`viewer` is `self` when
+`tail`, `watch`, `poster`), `bytes_total{dir,from,viewer}` (`viewer` is `self` when
 the session is the one that fetched the chunk, `unknown` when the pod's
 memory no longer holds who did), `upstream_ttfb_seconds`, `inflight`,
 `cache_chunks_total{op}`, `locate_total{outcome}` (`ok`, `gone`, `denied`, `changed`,
