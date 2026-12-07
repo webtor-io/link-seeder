@@ -107,7 +107,7 @@ func testTouchMap(t *testing.T, dir string) *TouchMap {
 func noStoreSeeder(t *testing.T) (s *LinkSeeder, data string) {
 	t.Helper()
 	data = t.TempDir()
-	s, err := NewLinkSeeder(testContext(t, data), testTouchMap(t, data), nil, nil, nil)
+	s, err := NewLinkSeeder(testContext(t, data), testTouchMap(t, data), nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

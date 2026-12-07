@@ -3,6 +3,8 @@ package services
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -235,19 +238,26 @@ func denyFile(t *testing.T, hosts string) *links.DenyFile {
 	return links.NewDenyFile(path, nil)
 }
 
+// runFetch serves r.org and r.cdn on their host's port 80, and over TLS on
+// its port 443.
 func runFetch(t *testing.T, r fetchRow) (*http.Response, string, []string) {
 	t.Helper()
 	routes := map[string]string{}
-	for host, h := range map[string]http.Handler{"files.example.org:80": r.org, "cdn.example.net:80": r.cdn} {
+	var roots *x509.CertPool
+	for host, h := range map[string]http.Handler{"files.example.org": r.org, "cdn.example.net": r.cdn} {
 		if h != nil {
-			srv := httptest.NewServer(h)
+			srv, tlsSrv := httptest.NewServer(h), httptest.NewTLSServer(h)
 			t.Cleanup(srv.Close)
-			routes[host] = srv.Listener.Addr().String()
+			t.Cleanup(tlsSrv.Close)
+			routes[host+":80"], routes[host+":443"] = srv.Listener.Addr().String(), tlsSrv.Listener.Addr().String()
+			roots = tlsSrv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
 		}
 	}
 	var dialed []string
 	var mu sync.Mutex
 	c := newSourceClient(denyFile(t, r.deny), r.own, false, routedDial(routes, &dialed, &mu))
+	// Every test server has one certificate, of example.com, not of the routed hosts.
+	c.http.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: roots, ServerName: "example.com"}
 	timeout := r.timeout
 	if timeout == 0 {
 		timeout = 5 * time.Second
@@ -283,6 +293,67 @@ func TestFetch(t *testing.T) {
 			}
 			if r.check != nil {
 				r.check(t, resp, dialed)
+			}
+		})
+	}
+}
+
+// srcTLS is srcURL over https, where a locator's cookie may go (ruling R2).
+const srcTLS = "https://files.example.org/a/b.mp4"
+
+func TestFetchLocator(t *testing.T) {
+	quietLog(t)
+	const clipUA = "Webtor/1 clips (+https://webtor.io)" // not sourceUA, so a request that drops it is seen
+	loc := &locator{url: srcTLS, host: "Files.Example.ORG", cookie: "sess=s3cret",
+		header: http.Header{"User-Agent": {clipUA}, "Referer": {clipPage}}}
+	src := source{URL: srcTLS, Size: 1000, ETag: srcETag, Loc: loc}
+	first := func(s *swapSource) http.Header { s.mu.Lock(); defer s.mu.Unlock(); return s.reqs[0] }
+	t.Run("the locator's host", func(t *testing.T) {
+		org := goodSource()
+		if _, class, _ := runFetch(t, fetchRow{src: src, org: org}); class != "" {
+			t.Fatal(class)
+		}
+		h := org.requests()[0]
+		for k, v := range map[string]string{"Cookie": "sess=s3cret", "Referer": clipPage,
+			"User-Agent": clipUA, "Range": "bytes=10-19", "If-Match": srcETag, hopHeader: "1"} {
+			if h.Get(k) != v {
+				t.Errorf("%s %q, want %q", k, h.Get(k), v)
+			}
+		}
+	})
+	t.Run("a redirect onto another host", func(t *testing.T) { // Review Focus 4
+		org, cdn := &swapSource{h: redirectTo("https://cdn.example.net/b.mp4")}, goodSource()
+		if _, class, _ := runFetch(t, fetchRow{src: src, org: org, cdn: cdn}); class != "" {
+			t.Fatal(class)
+		}
+		if first(org).Get("Cookie") != "sess=s3cret" {
+			t.Fatal("no cookie on the locator's own host")
+		}
+		if h := cdn.requests()[0]; h.Get("Cookie") != "" || h.Get("Referer") != clipPage || h.Get("User-Agent") != clipUA {
+			t.Fatalf("hop onto cdn.example.net: %v", h)
+		}
+	})
+	t.Run("no User-Agent of its own", func(t *testing.T) {
+		bare := *loc
+		bare.header = http.Header{"Referer": {clipPage}}
+		org := goodSource()
+		runFetch(t, fetchRow{src: source{URL: srcTLS, Size: 1000, ETag: srcETag, Loc: &bare}, org: org})
+		if ua := org.requests()[0].Get("User-Agent"); ua != sourceUA {
+			t.Fatalf("User-Agent %q", ua)
+		}
+	})
+	// Ruling R2: a cookie never goes over http. The hop it would go on is
+	// denied before it is dialed, so the reader locates again once.
+	plain := *loc
+	plain.url = srcURL
+	for name, r := range map[string]fetchRow{
+		"a locator over http":              {src: source{URL: srcURL, Size: 1000, ETag: srcETag, Loc: &plain}, org: goodSource()},
+		"a redirect onto http of its host": {src: src, org: redirectTo("http://files.example.org/b.mp4")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, class, dialed := runFetch(t, r)
+			if class != classDenied || slices.Contains(dialed, "files.example.org:80") {
+				t.Fatalf("class %q, dialed %v; want %q, files.example.org:80 not dialed", class, dialed, classDenied)
 			}
 		})
 	}
@@ -341,18 +412,24 @@ func TestFetchLogsNoAddress(t *testing.T) {
 
 // TestDefaultDialerRefuses: the client of the process (no dial given) judges
 // the address it connects to. Port 80 passes checkHop, loopback does not pass
-// sourceControl; without Control this would be unreachable.
+// sourceControl; without Control this would be unreachable. A clip's locator
+// goes through the same client.
 func TestDefaultDialerRefuses(t *testing.T) {
 	quietLog(t)
 	c := newSourceClient(nil, nil, false, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	resp, class := c.fetch(ctx, "chunk", source{URL: "http://127.0.0.1/x", Size: 1000, ETag: srcETag}, 0, 9)
-	if resp != nil {
-		_ = resp.Body.Close()
-	}
-	if class != classRefused {
-		t.Fatalf("class %q, want %q", class, classRefused)
+	for _, src := range []source{
+		{URL: "http://127.0.0.1/x", Size: 1000, ETag: srcETag},
+		{URL: "http://127.0.0.1/x", Size: 1000, ETag: srcETag, Loc: &locator{url: "http://127.0.0.1/x", host: "127.0.0.1"}},
+	} {
+		resp, class := c.fetch(ctx, "chunk", src, 0, 9)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if class != classRefused {
+			t.Fatalf("locator %v: class %q, want %q", src.Loc != nil, class, classRefused)
+		}
 	}
 }
 

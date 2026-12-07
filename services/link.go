@@ -15,16 +15,25 @@ import (
 // link is what a read needs of a descriptor.
 type link struct {
 	ID, Name, Type string
+	Host           string // the descriptor's Host(): the source's host, a clip's page host
 	VK8            string // the first 8 hex of the version key: names this version's chunks
 	FP             string
 	Src            source
+	Clip           *clipRef // nil for a file
 	NoStore        bool
 	MaxAge         time.Duration
 }
 
+// clipRef is what Locate asks of a clip's descriptor.
+type clipRef struct {
+	Plat, Page, Key string
+	Item            int
+	Fmt             string
+}
+
 var (
 	// errLinkVersion: a descriptor of a format version or kind this build
-	// does not read (a rollback below the writer, a clip before Э4).
+	// does not read (a rollback below the writer, a build before Э5).
 	errLinkVersion = errors.New("link descriptor of an unknown version or kind")
 	// errLinkMismatch: the descriptor is not a valid one of its ID.
 	errLinkMismatch = errors.New("link descriptor does not match its id")
@@ -43,7 +52,7 @@ func newLink(id string, desc []byte) (*link, error) {
 	if err := json.Unmarshal(desc, &head); err != nil {
 		return nil, errLinkMismatch
 	}
-	if head.V != 1 || head.K != links.KindDirect {
+	if head.V != 1 || (head.K != links.KindDirect && head.K != links.KindClip) {
 		return nil, errLinkVersion
 	}
 	d, err := links.Parse(desc)
@@ -57,9 +66,13 @@ func newLink(id string, desc []byte) (*link, error) {
 		ID:   id,
 		Name: d.Name,
 		Type: d.Type,
-		VK8:  links.VersionKey(d.Size, links.Validator(d.ETag, d.MTime), d.Type)[:8],
+		Host: d.Host(),
+		VK8:  d.VersionKey()[:8],
 		FP:   d.FP,
-		Src:  source{URL: d.Src, Size: d.Size, MTime: d.MTime},
+		Src:  source{URL: d.Src, Size: d.Size, MTime: d.MTime}, // a clip has no src: its locator names the file
+	}
+	if d.K == links.KindClip {
+		l.Clip = &clipRef{Plat: d.Plat, Page: d.Page, Key: d.Key, Item: d.Item, Fmt: d.Fmt}
 	}
 	if links.Strong(d.ETag) {
 		l.Src.ETag = d.ETag

@@ -129,6 +129,7 @@ type source struct {
 	Size  int64
 	ETag  string
 	MTime string
+	Loc   *locator // a clip's: its headers, and its cookie for Loc.host; nil for a file
 }
 
 type sourceClient struct {
@@ -207,7 +208,9 @@ func (c *sourceClient) checkHop(u *url.URL) string {
 // busy. fp's tail takes none: it runs under the slot of its chunk 0, or of
 // the edge check's head, which waits for it. kind is what the request is for
 // (chunk, exact, check, head, tail, or watch: a stats stream's check): it is
-// counted with its outcome.
+// counted with its outcome. A clip's request carries its locator's headers
+// on every hop, and its cookie only on a hop onto the locator's host, over
+// https: such a hop over http is denied before it is dialed (ruling R2).
 func (c *sourceClient) fetch(ctx context.Context, kind string, src source, start, end int64) (resp *http.Response, class string) {
 	gone := false // the reader left: unreachable to the caller, yet no failure of the source
 	defer func() {
@@ -220,8 +223,13 @@ func (c *sourceClient) fetch(ctx context.Context, kind string, src source, start
 		return nil, c.refuse("", 0, classRefused, nil) // err carries the address
 	}
 	h := http.Header{}
+	if src.Loc != nil && src.Loc.header != nil { // a nil Header clones to nil
+		h = src.Loc.header.Clone()
+	}
 	h.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-	h.Set("User-Agent", sourceUA)
+	if h.Get("User-Agent") == "" {
+		h.Set("User-Agent", sourceUA)
+	}
 	h.Set(hopHeader, "1")
 	if links.Strong(src.ETag) {
 		h.Set("If-Match", src.ETag)
@@ -239,6 +247,13 @@ func (c *sourceClient) fetch(ctx context.Context, kind string, src source, start
 		if class = c.checkHop(u); class != "" {
 			return nil, c.refuse(host, 0, class, nil)
 		}
+		hh := h.Clone()
+		if l := src.Loc; l != nil && l.cookie != "" && strings.EqualFold(host, l.host) {
+			if u.Scheme != "https" {
+				return nil, c.refuse(host, 0, classDenied, nil)
+			}
+			hh.Set("Cookie", l.cookie)
+		}
 		if s := links.Site(host); s != site && kind != "tail" {
 			release()
 			next, ok := c.slots.try(s)
@@ -248,7 +263,7 @@ func (c *sourceClient) fetch(ctx context.Context, kind string, src source, start
 			site, release = s, next
 		}
 		began := time.Now()
-		resp, err = c.http.Do((&http.Request{Method: http.MethodGet, URL: u, Header: h.Clone()}).WithContext(ctx))
+		resp, err = c.http.Do((&http.Request{Method: http.MethodGet, URL: u, Header: hh}).WithContext(ctx))
 		if err == nil {
 			mt.ttfb.Observe(time.Since(began).Seconds())
 		} else {

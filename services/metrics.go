@@ -24,6 +24,8 @@ var (
 	chunkOps  = []string{"hit", "miss", "write", "skip", "drop"}
 	bytesFrom = []string{"cache", "source"}
 	viewers   = []string{"self", "other", "unknown"}
+	// locateOutcomes are the outcome labels of link_seeder_locate_total.
+	locateOutcomes = []string{"ok", classGone, classDenied, classChanged, classRefused, classOff, classUnreachable, classBusy}
 )
 
 type metrics struct {
@@ -36,6 +38,7 @@ type metrics struct {
 	fpMismatch prometheus.Counter
 	cacheBytes *prometheus.GaugeVec
 	hotBytes   *prometheus.CounterVec
+	locate     *prometheus.CounterVec
 }
 
 // newMetrics registers the series with reg.
@@ -60,8 +63,10 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 			Help: "Bytes of link chunks on a shard, counted every 10 minutes."}, []string{"shard", "kind"}),
 		hotBytes: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "link_seeder_hot_bytes_total",
 			Help: "Bytes sent of the resources that sent over 1 GiB on this pod today (UTC), at most 5."}, []string{"resource_id"}),
+		locate: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "link_seeder_locate_total",
+			Help: "Locate calls to link-resolver by outcome: ok, or the X-Link-Error class of the refusal."}, []string{"outcome"}),
 	}
-	reg.MustRegister(m.requests, m.upstream, m.bytes, m.ttfb, m.inflight, m.chunks, m.fpMismatch, m.cacheBytes, m.hotBytes)
+	reg.MustRegister(m.requests, m.upstream, m.bytes, m.ttfb, m.inflight, m.chunks, m.fpMismatch, m.cacheBytes, m.hotBytes, m.locate)
 	for _, o := range requestOutcomes {
 		m.requests.WithLabelValues(o).Add(0)
 	}
@@ -80,6 +85,9 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 		m.chunks.WithLabelValues(o).Add(0)
 	}
 	m.fpMismatch.Add(0)
+	for _, o := range locateOutcomes {
+		m.locate.WithLabelValues(o).Add(0)
+	}
 	return m
 }
 

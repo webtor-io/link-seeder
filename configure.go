@@ -16,6 +16,7 @@ func configure(app *cli.App) {
 	app.Flags = s.RegisterSourceFlags(app.Flags)
 	app.Flags = s.RegisterCacheFlags(app.Flags)
 	app.Flags = s.RegisterTorrentStoreFlags(app.Flags)
+	app.Flags = s.RegisterLinkResolverFlags(app.Flags)
 	app.Action = run
 }
 
@@ -36,8 +37,12 @@ func run(c *cli.Context) error {
 	// Setting LinkStoreMap (nil without TORRENT_STORE_SERVICE_HOST)
 	linkStoreMap := s.NewLinkStoreMap(torrentStore)
 
+	// Setting LinkResolver (nil without LINK_RESOLVER_LOCAL_SERVICE_HOST)
+	linkResolver := s.NewLinkResolver(c)
+	defer linkResolver.Close()
+
 	// Setting LinkSeeder
-	linkSeeder, err := s.NewLinkSeeder(c, touchMap, linkStoreMap, sourceClient, cacheSwitch)
+	linkSeeder, err := s.NewLinkSeeder(c, touchMap, linkStoreMap, sourceClient, cacheSwitch, linkResolver)
 	if err != nil {
 		return err
 	}

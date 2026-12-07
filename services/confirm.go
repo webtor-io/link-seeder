@@ -38,9 +38,13 @@ func (s *LinkSeeder) confirm(ctx context.Context, l *link, dir string) string {
 
 // askVersion asks l's source whether its version stands (a conditional
 // bytes=0-0, the body closed unread), keeps the answer and returns its
-// class; kind labels the request.
+// class; kind labels the request. stale, a clip's check that asked no one
+// about the clip, is not kept.
 func (s *LinkSeeder) askVersion(ctx context.Context, kind string, l *link, dir string) string {
-	resp, class := s.src.fetch(ctx, kind, l.Src, 0, 0)
+	resp, class := s.fetchLink(ctx, kind, l, 0, 0)
+	if class == classStale {
+		return class
+	}
 	if class == "" {
 		_ = resp.Body.Close()
 	}
@@ -137,7 +141,7 @@ func (f *chunkFetch) checkFP(ctx context.Context, l *link, body io.Reader) (got 
 		need = headLen
 		go func() {
 			defer close(tailDone)
-			tail, tailClass, tailErr = f.s.fetchTail(ctx, l.Src, tailFrom)
+			tail, tailClass, tailErr = f.s.fetchTail(ctx, l, tailFrom)
 		}()
 	} else {
 		close(tailDone)
@@ -175,14 +179,14 @@ func (f *chunkFetch) checkFP(ctx context.Context, l *link, body io.Reader) (got 
 	return got, "", nil
 }
 
-// fetchTail reads bytes [from, src.Size) of src: fp's tail beyond chunk 0.
-func (s *LinkSeeder) fetchTail(ctx context.Context, src source, from int64) ([]byte, string, error) {
-	resp, class := s.src.fetch(ctx, "tail", src, from, src.Size-1)
+// fetchTail reads bytes [from, l.Src.Size) of l: fp's tail beyond chunk 0.
+func (s *LinkSeeder) fetchTail(ctx context.Context, l *link, from int64) ([]byte, string, error) {
+	resp, class := s.fetchLink(ctx, "tail", l, from, l.Src.Size-1)
 	if class != "" {
 		return nil, class, nil
 	}
 	defer resp.Body.Close()
-	b := make([]byte, src.Size-from)
+	b := make([]byte, l.Src.Size-from)
 	if _, err := io.ReadFull(resp.Body, b); err != nil {
 		return nil, "", err
 	}
@@ -249,7 +253,7 @@ func (s *LinkSeeder) fpChecked(ctx context.Context, l *link) string {
 // the class of the refusal.
 func (s *LinkSeeder) checkEdges(ctx context.Context, l *link) string {
 	headLen, tailFrom := fpEdges(l.Src.Size)
-	resp, class := s.src.fetch(ctx, "head", l.Src, 0, headLen-1)
+	resp, class := s.fetchLink(ctx, "head", l, 0, headLen-1)
 	if class != "" {
 		return class
 	}
@@ -258,7 +262,7 @@ func (s *LinkSeeder) checkEdges(ctx context.Context, l *link) string {
 	if _, err := io.ReadFull(resp.Body, head); err != nil {
 		return classUnreachable
 	}
-	tail, class, err := s.fetchTail(ctx, l.Src, tailFrom)
+	tail, class, err := s.fetchTail(ctx, l, tailFrom)
 	if class != "" {
 		return class
 	}

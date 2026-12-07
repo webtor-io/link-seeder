@@ -55,11 +55,14 @@ func chunkCount(size int64) int64 {
 
 // keep reports whether a download of l starting for r is renamed into its
 // chunk once complete: the cache is on, the read is not Vault's (its pledge
-// must not put a whole file on the shard), the source allows storing, and
-// the chunks of the ID are below PER_TORRENT_CACHE_BUDGET. Past the ceiling
-// a miss goes through a temp file removed after the answer.
+// must not put a whole file on the shard), the source allows storing, it is
+// not a clip without a strong ETag of its format (a new locator may serve
+// another encoding of the same length, and chunks of both would mix: measure
+// 4.0, finding 4), and the chunks of the ID are below
+// PER_TORRENT_CACHE_BUDGET. Past the ceiling a miss goes through a temp file
+// removed after the answer.
 func (s *LinkSeeder) keep(l *link, r *http.Request, dir string) bool {
-	if s.cache.Off() || r.Header.Get("X-Role") == "vault" || l.NoStore {
+	if s.cache.Off() || r.Header.Get("X-Role") == "vault" || l.NoStore || (l.Clip != nil && l.Src.ETag == "") {
 		return false
 	}
 	if s.budget == 0 {

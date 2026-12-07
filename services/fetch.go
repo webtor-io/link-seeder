@@ -154,7 +154,7 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 		class = f.s.fpChecked(ctx, l)
 	}
 	if class == "" {
-		resp, class = f.s.src.fetch(ctx, "chunk", l.Src, start, start+f.size-1)
+		resp, class = f.s.fetchLink(ctx, "chunk", l, start, start+f.size-1)
 	}
 	keep := f.keep
 	var got int64

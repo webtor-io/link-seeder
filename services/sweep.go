@@ -66,7 +66,8 @@ func (s *LinkSeeder) scanCache(now time.Time) {
 // not links' and are left alone.
 // The confirmations and refusals older than confirmEvery go too: they would
 // be asked again anyway, and the matched fps of the IDs left unconfirmed; and
-// the session budgets that have not moved for an hour.
+// the session budgets that have not moved for an hour; and the clips'
+// locators past locatorTTL, with no Locate in progress or busy holding.
 func (s *LinkSeeder) sweep(now time.Time) {
 	tmps, _ := filepath.Glob(filepath.Join(s.tom.p, links.Prefix+"*", "link", ".tmp-*"))
 	for _, p := range tmps {
@@ -98,6 +99,11 @@ func (s *LinkSeeder) sweep(now time.Time) {
 	for id := range s.fpOK {
 		if _, ok := s.confirmed[id]; !ok {
 			delete(s.fpOK, id)
+		}
+	}
+	for id, e := range s.locs {
+		if e.run == nil && !now.Before(e.until) && (e.loc == nil || now.Sub(e.loc.at) >= locatorTTL) {
+			delete(s.locs, id)
 		}
 	}
 }

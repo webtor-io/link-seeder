@@ -7,12 +7,14 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/urfave/cli"
+	lrp "github.com/webtor-io/link-resolver/proto"
 	"github.com/webtor-io/torrent-store/links"
 )
 
@@ -54,6 +56,9 @@ type LinkSeeder struct {
 	lsm          *LinkStoreMap // nil: every read is 424 off
 	src          *sourceClient
 	cache        *cacheSwitch
+	// locate is Locate of the node's link-resolver; nil: every clip read is
+	// 424 off.
+	locate       func(ctx context.Context, in *lrp.LocateRequest) (*lrp.LocateReply, error)
 	budget       int64 // bytes of chunks one ID keeps on disk; 0: no ceiling
 	busyPerID    int
 	chunkTimeout time.Duration
@@ -64,7 +69,7 @@ type LinkSeeder struct {
 	now          func() time.Time
 	budgets      budgets
 	hot          *hotBytes
-	checks       sync.WaitGroup // the stats streams' checks of sources in progress
+	checks       sync.WaitGroup // background work in progress: the stats streams' checks of sources, Locates
 
 	mu        sync.Mutex
 	inflight  map[string]int         // answers in progress by ID
@@ -75,17 +80,18 @@ type LinkSeeder struct {
 	fpChecks  map[string]*fpCheck    // by ID: the check of its edges in progress
 	watching  map[string]bool        // by ID: a stats stream's check of its source in progress
 	writers   map[string]writer      // by ID.number: the session that fetched the chunk
+	locs      map[string]*locEntry   // by ID: a clip's locator, its Locate in progress, Locate's refusal held
 
 	statsMu sync.Mutex
 	stats   map[string]*linkStat // by ID, while a stats stream of it is open
 }
 
-func NewLinkSeeder(c *cli.Context, tom *TouchMap, lsm *LinkStoreMap, src *sourceClient, cache *cacheSwitch) (*LinkSeeder, error) {
+func NewLinkSeeder(c *cli.Context, tom *TouchMap, lsm *LinkStoreMap, src *sourceClient, cache *cacheSwitch, lr *LinkResolver) (*LinkSeeder, error) {
 	budget, err := cacheBudget(c.String(CacheBudgetFlag))
 	if err != nil {
 		return nil, err
 	}
-	return &LinkSeeder{
+	s := &LinkSeeder{
 		tom:          tom,
 		stallTimeout: c.Duration(StreamStallTimeoutFlag),
 		lsm:          lsm,
@@ -106,9 +112,14 @@ func NewLinkSeeder(c *cli.Context, tom *TouchMap, lsm *LinkStoreMap, src *source
 		fpChecks:     map[string]*fpCheck{},
 		watching:     map[string]bool{},
 		writers:      map[string]writer{},
+		locs:         map[string]*locEntry{},
 		stats:        map[string]*linkStat{},
 		hot:          newHotBytes(mt.hotBytes),
-	}, nil
+	}
+	if lr != nil { // a method value of a nil *LinkResolver is not a nil func
+		s.locate = lr.Locate
+	}
+	return s, nil
 }
 
 func (s *LinkSeeder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -150,6 +161,10 @@ func (s *LinkSeeder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.refuse(w, id, status, class, err)
 		return
 	}
+	if l.Clip != nil && s.locate == nil {
+		s.refuse(w, id, http.StatusFailedDependency, classOff, nil)
+		return
+	}
 	// THP sends the decoded path (torrent-web-seeder 8715643
 	// server/services/web_seeder.go:855-861).
 	if p := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/"), id+"/"); p != l.Name {
@@ -188,9 +203,14 @@ func (s *LinkSeeder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if class := lr.prime(start, end, closed && end-start+1 <= exactMax); class != "" {
 			if class == classLocal {
 				s.refuse(w, id, http.StatusInternalServerError, "", nil)
-			} else {
-				s.refuse(w, id, statusOf(class), class, nil)
+				return
 			}
+			if class == classBusy {
+				if ra := s.locateRetry(id); ra > 0 { // Locate's busy holds that long
+					w.Header().Set("Retry-After", strconv.Itoa(ra))
+				}
+			}
+			s.refuse(w, id, statusOf(class), class, nil)
 			return
 		}
 	}
@@ -246,12 +266,13 @@ func (s *LinkSeeder) refuse(w http.ResponseWriter, id string, status int, class 
 }
 
 // refuse answers a read that is not served: X-Link-Error names the class, and
-// every 424 carries Retry-After so a player waits instead of hammering.
+// every 424 carries Retry-After so a player waits instead of hammering: 30
+// unless the caller set one.
 func refuse(w http.ResponseWriter, status int, class string) {
 	if class != "" {
 		w.Header().Set("X-Link-Error", class)
 	}
-	if status == http.StatusFailedDependency {
+	if status == http.StatusFailedDependency && w.Header().Get("Retry-After") == "" {
 		w.Header().Set("Retry-After", "30")
 	}
 	http.Error(w, http.StatusText(status), status)

@@ -475,7 +475,7 @@ func TestSweepTmp(t *testing.T) {
 	t.Run("one dir", func(t *testing.T) {
 		dataDir := t.TempDir()
 		c := testContext(t, dataDir)
-		s, err := NewLinkSeeder(c, NewTouchMap(c), nil, nil, nil)
+		s, err := NewLinkSeeder(c, NewTouchMap(c), nil, nil, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

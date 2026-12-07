@@ -65,7 +65,7 @@ func (lr *linkReader) prime(start, end int64, exact bool) string {
 			return classBusy
 		}
 		ctx, cancel := context.WithTimeout(lr.ctx, lr.s.chunkTimeout)
-		resp, class := lr.s.src.fetch(ctx, "exact", lr.l.Src, start, end)
+		resp, class := lr.s.fetchLink(ctx, "exact", lr.l, start, end)
 		if class != "" {
 			cancel()
 			lr.s.budgets.refund(session, n)       // no byte came
