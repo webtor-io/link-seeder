@@ -168,6 +168,10 @@ func (s *LinkSeeder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// THP sends the decoded path (torrent-web-seeder 8715643
 	// server/services/web_seeder.go:855-861).
 	if p := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/"), id+"/"); p != l.Name {
+		if p == posterPath && l.Clip != nil {
+			s.servePoster(w, r, l)
+			return
+		}
 		mt.requests.WithLabelValues("not_found").Inc()
 		http.NotFound(w, r)
 		return

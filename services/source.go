@@ -130,6 +130,9 @@ type source struct {
 	ETag  string
 	MTime string
 	Loc   *locator // a clip's: its headers, and its cookie for Loc.host; nil for a file
+	// Whole: a post's picture, with no size or validator: the object whole,
+	// of any version, at most end+1 bytes, over https on every hop.
+	Whole bool
 }
 
 type sourceClient struct {
@@ -247,6 +250,9 @@ func (c *sourceClient) fetch(ctx context.Context, kind string, src source, start
 		if class = c.checkHop(u); class != "" {
 			return nil, c.refuse(host, 0, class, nil)
 		}
+		if src.Whole && u.Scheme != "https" {
+			return nil, c.refuse(host, 0, classRefused, nil)
+		}
 		hh := h.Clone()
 		if l := src.Loc; l != nil && l.cookie != "" && strings.EqualFold(host, l.host) {
 			if u.Scheme != "https" {
@@ -307,10 +313,18 @@ func (b slotBody) Close() error {
 }
 
 // judge is the class of an answer that is not a redirect: "" for a 206 of
-// exactly [start, end] of a file of src.Size under src's validator.
+// exactly [start, end] of a file of src.Size under src's validator; of a
+// Whole src, for a 206 of all of an object of at most end+1 bytes from start,
+// or a 200 (Range ignored) that says no more than end+1 bytes or no length:
+// its reader caps the body at end+1 bytes.
 func judge(resp *http.Response, src source, start, end int64) string {
 	switch code := resp.StatusCode; {
 	case code == http.StatusPartialContent:
+	case code == http.StatusOK && src.Whole:
+		if resp.ContentLength > end+1 {
+			return classNoRange
+		}
+		return ""
 	case code == http.StatusPreconditionFailed, code == http.StatusRequestedRangeNotSatisfiable:
 		return classChanged
 	case code == http.StatusNotFound, code == http.StatusGone:
@@ -328,6 +342,11 @@ func judge(resp *http.Response, src source, start, end int64) string {
 	switch {
 	case !ok:
 		return classNoRange
+	case src.Whole:
+		if s != start || e != total-1 || total > end+1 {
+			return classNoRange
+		}
+		return ""
 	case total != src.Size:
 		return classChanged
 	case links.Strong(src.ETag) && resp.Header.Get("ETag") != src.ETag:

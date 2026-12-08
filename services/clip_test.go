@@ -147,14 +147,15 @@ func mkClip(t *testing.T, content []byte, etag, mtime string) (id string, desc [
 // clipSeed is a seeder with one clip and its world: cdn and cdn2
 // (cdn.example.net, cdn2.example.net, over https) both serve data under the
 // clip's validator; res locates it at clipCDN with clipHeaders and clipCookie.
+// img (img.example.net, over https) answers 404 until a test sets it.
 type clipSeed struct {
-	s         *LinkSeeder
-	dataDir   string
-	id        string
-	data      []byte
-	descs     map[string][]byte // the store's: a test may swap the descriptor before the first read
-	cdn, cdn2 *swapSource
-	res       *fakeResolver
+	s              *LinkSeeder
+	dataDir        string
+	id             string
+	data           []byte
+	descs          map[string][]byte // the store's: a test may swap the descriptor before the first read
+	cdn, cdn2, img *swapSource
+	res            *fakeResolver
 }
 
 func seedClip(t *testing.T, data []byte, etag, mtime string) *clipSeed {
@@ -163,8 +164,10 @@ func seedClip(t *testing.T, data []byte, etag, mtime string) *clipSeed {
 	c := &clipSeed{id: id, data: data, descs: map[string][]byte{id: desc},
 		cdn:  &swapSource{h: cdnSource(etag, srcMTime, data)},
 		cdn2: &swapSource{h: cdnSource(etag, srcMTime, data)},
+		img:  &swapSource{h: statusSource(http.StatusNotFound)},
 		res:  &fakeResolver{reply: locatorReply(clipCDN, clipHeaders, clipCookie)}}
-	c.s, c.dataDir, _ = newTestSeeder(t, map[string]http.Handler{"cdn.example.net:443": c.cdn, "cdn2.example.net:443": c.cdn2}, c.descs)
+	c.s, c.dataDir, _ = newTestSeeder(t, map[string]http.Handler{"cdn.example.net:443": c.cdn,
+		"cdn2.example.net:443": c.cdn2, "img.example.net:443": c.img}, c.descs)
 	c.s.locate = c.res.locate
 	return c
 }

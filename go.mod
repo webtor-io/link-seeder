@@ -11,7 +11,7 @@ require (
 	github.com/urfave/cli v1.22.17
 	github.com/webtor-io/common-services v0.0.0-20261023042905-2ca447be4f69
 	github.com/webtor-io/lazymap v0.0.0-20261021184726-55fd9cba3e7a
-	github.com/webtor-io/link-resolver v0.0.0-20261206222421-6899e7b897e3
+	github.com/webtor-io/link-resolver v0.0.0-20261208061025-4eb935dccb36
 	github.com/webtor-io/torrent-store v1.3.0
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261202194610-22e8acf14972
 	google.golang.org/grpc v1.83.2
