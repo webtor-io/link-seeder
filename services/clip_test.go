@@ -271,6 +271,19 @@ func TestClipLocatorRefresh(t *testing.T) {
 			}
 		}
 	})
+	t.Run("an unpinned clip: the check at an old locator refused, the next one serves", func(t *testing.T) {
+		c := seedClip(t, fill(6<<20), "", srcMTime.Format(http.TimeFormat))
+		if rec := serve(c.s, linkReq(http.MethodGet, c.id, "b.mp4", "bytes=0-0")); rec.Code != 206 { // a locator, no match
+			t.Fatal(rec.Code)
+		}
+		c.res.set(locatorReply(clipCDN2, clipHeaders, clipCookie), nil)
+		c.cdn.set(statusSource(403))
+		rec := serve(c.s, linkReq(http.MethodGet, c.id, "b.mp4", "bytes=4194304-"))
+		if want := []string{"bytes=0-65535", "bytes=6225920-6291455", "bytes=4194304-6291455"}; rec.Code != 206 ||
+			!bytes.Equal(rec.Body.Bytes(), c.data[4<<20:]) || c.res.n() != 2 || !slices.Equal(c.cdn2.ranges(), want) {
+			t.Fatalf("%d %q, %d Locates, cdn2 %q", rec.Code, rec.Header().Get("X-Link-Error"), c.res.n(), c.cdn2.ranges())
+		}
+	})
 	t.Run("the next one refused too", func(t *testing.T) {
 		c := warm(t, 1000)
 		c.cdn.set(statusSource(403))
@@ -323,6 +336,93 @@ func TestClipLocatorRefresh(t *testing.T) {
 			t.Fatalf("%d, %d Locates, cdn2 %q", rec.Code, c.res.n(), c.cdn2.ranges())
 		}
 	})
+}
+
+// onRange is h, which runs f first on the first request for rng.
+func onRange(h http.Handler, rng string, f func()) http.Handler {
+	var once sync.Once
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") == rng {
+			once.Do(f)
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+// A clip no strong ETag pins has its edges checked at every locator its
+// chunks come from, and a chunk comes from the locator checked: a locator
+// replaced mid-read by one serving another encoding of the same length cuts
+// the read before a byte of it goes out, and a resume is 404 changed; one
+// serving the same bytes costs one more edge check; chunk 0's tail is read
+// at chunk 0's locator. A clip pinned by its ETag is checked once per ID,
+// whatever its locator.
+func TestClipLocatorReplacedMidRead(t *testing.T) {
+	quietLog(t)
+	lm := srcMTime.Format(http.TimeFormat)
+	data := fill(12 << 20)
+	other := bytes.Clone(data) // another encoding of the same length
+	for i := range other {
+		other[i] ^= 0xff
+	}
+	tailOff := bytes.Clone(data) // the head and the middle of data, another tail
+	for i := len(tailOff) - links.Edge; i < len(tailOff); i++ {
+		tailOff[i] ^= 0xff
+	}
+	const head, tail = "bytes=0-65535", "bytes=12517376-12582911"
+	const chunk0, chunk1, chunk2 = "bytes=0-4194303", "bytes=4194304-8388607", "bytes=8388608-12582911"
+	for _, c := range []struct {
+		name, etag, mtime string
+		rng, at           string // the read, and the request during which the locator expires
+		first, next       []byte // what the first locator serves, and the new one
+		code, from, to    int    // the read's status, and it gets data[from:to]
+		cdn, cdn2         []string
+		mismatch          float64 // fp_mismatch_total{at=locator}
+		resume            int     // the status of a resume at chunk 2
+	}{
+		{"unpinned, another encoding", "", lm, "bytes=0-", chunk1, data, other, 206, 0, 8 << 20,
+			[]string{chunk0, tail, chunk1}, []string{head, tail}, 1, 404},
+		{"unpinned, the same bytes", "", lm, "bytes=0-", chunk1, data, data, 206, 0, 12 << 20,
+			[]string{chunk0, tail, chunk1}, []string{head, tail, chunk2}, 0, 206},
+		{"unpinned, replaced while the edges are checked", "", lm, "bytes=4194304-", tail, data, other, 206, 4 << 20, 8 << 20,
+			[]string{head, tail, chunk1}, []string{head, tail}, 1, 404},
+		{"unpinned, replaced between chunk 0 and its tail", "", lm, "bytes=0-", chunk0, tailOff, data, 404, 0, 0,
+			[]string{chunk0, tail}, nil, 1, 206},
+		{"pinned, the same bytes", srcETag, "", "bytes=0-", chunk1, data, data, 206, 0, 12 << 20,
+			[]string{chunk0, tail, chunk1}, []string{chunk2}, 0, 206},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := seedClip(t, data, c.etag, c.mtime)
+			clk := testClock(s.s)
+			s.cdn2.set(cdnSource(c.etag, srcMTime, c.next))
+			s.cdn.set(onRange(cdnSource(c.etag, srcMTime, c.first), c.at, func() {
+				clk.Add(int64(locatorTTL))
+				s.res.set(locatorReply(clipCDN2, clipHeaders, clipCookie), nil)
+			}))
+			before := series(t, prometheus.DefaultGatherer)
+			rec := serve(s.s, linkReq(http.MethodGet, s.id, "b.mp4", c.rng))
+			if c.code == 404 && (rec.Code != 404 || rec.Header().Get("X-Link-Error") != "changed") ||
+				c.code == 206 && (rec.Code != 206 || !bytes.Equal(rec.Body.Bytes(), data[c.from:c.to])) {
+				t.Fatalf("%d %q, %d bytes, of the content: %v; want %d and data[%d:%d]", rec.Code, rec.Header().Get("X-Link-Error"),
+					rec.Body.Len(), bytes.Equal(rec.Body.Bytes(), data[c.from:c.from+rec.Body.Len()]), c.code, c.from, c.to)
+			}
+			if got := slices.Sorted(slices.Values(s.cdn.ranges())); !slices.Equal(got, slices.Sorted(slices.Values(c.cdn))) {
+				t.Fatalf("cdn asked %q, want %q", s.cdn.ranges(), c.cdn)
+			}
+			if got := s.cdn2.ranges(); !slices.Equal(got, c.cdn2) {
+				t.Fatalf("the new locator asked %q, want %q", got, c.cdn2)
+			}
+			if d := delta(t, before); d["link_seeder_fp_mismatch_total{at=locator}"] != c.mismatch || d["link_seeder_fp_mismatch_total{at=id}"] != 0 {
+				t.Fatalf("fp mismatches moved %v, want at=locator +%v", d, c.mismatch)
+			}
+			n := len(s.cdn2.ranges())
+			resume := serve(s.s, linkReq(http.MethodGet, s.id, "b.mp4", "bytes=8388608-"))
+			if c.resume == 404 && (resume.Code != 404 || resume.Header().Get("X-Link-Error") != "changed" || len(chunkRanges(s.cdn2.ranges()[n:])) != 0) ||
+				c.resume == 206 && (resume.Code != 206 || !bytes.Equal(resume.Body.Bytes(), data[8<<20:])) {
+				t.Fatalf("resume: %d %q, %d bytes, the new locator asked %q", resume.Code, resume.Header().Get("X-Link-Error"),
+					resume.Body.Len(), s.cdn2.ranges()[n:])
+			}
+		})
+	}
 }
 
 // A new locator of another version: the read is 404 changed and the ID's chunks go.

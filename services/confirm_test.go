@@ -450,7 +450,7 @@ func TestSeekFirstEdgesSwapped(t *testing.T) {
 	id, desc := mkMP4(t, a)
 	src := &mediaSource{content: b} // same size, same ETag
 	s, dataDir, _ := newTestSeeder(t, map[string]http.Handler{"files.example.org:80": src}, map[string][]byte{id: desc})
-	before := testutil.ToFloat64(mt.fpMismatch)
+	before := testutil.ToFloat64(mt.fpMismatch.WithLabelValues("id"))
 	for _, rng := range []string{"bytes=4194304-", "bytes=4194304-5242879"} {
 		rec := serve(s, linkReq(http.MethodGet, id, "b.mp4", rng))
 		if rec.Code != 404 || rec.Header().Get("X-Link-Error") != "changed" {
@@ -466,7 +466,7 @@ func TestSeekFirstEdgesSwapped(t *testing.T) {
 			t.Fatalf("source saw %q: a chunk asked before the edges matched", src.seen())
 		}
 	}
-	if got := testutil.ToFloat64(mt.fpMismatch) - before; got != 2 {
+	if got := testutil.ToFloat64(mt.fpMismatch.WithLabelValues("id")) - before; got != 2 {
 		t.Fatalf("fp mismatches %v, want 2: a failed check is not kept", got)
 	}
 }
@@ -633,7 +633,7 @@ func TestSweepConfirmations(t *testing.T) {
 	now := time.Now()
 	s.confirmed["old"] = now.Add(-confirmEvery - time.Second)
 	s.confirmed["young"] = now.Add(-10 * time.Second)
-	s.fpOK["old"], s.fpOK["young"] = true, true
+	s.fpOK["old"], s.fpOK["young"] = nil, nil
 	s.refused["old"] = refusal{classBusy, now.Add(-confirmEvery - time.Second)}
 	s.refused["young"] = refusal{classBusy, now.Add(-10 * time.Second)}
 	s.sweep(now)
@@ -649,7 +649,7 @@ func TestSweepConfirmations(t *testing.T) {
 	if _, ok := s.refused["young"]; !ok {
 		t.Error("a refusal of 10 s was swept")
 	}
-	if !maps.Equal(s.fpOK, map[string]bool{"young": true}) {
+	if !maps.Equal(s.fpOK, map[string]*locator{"young": nil}) {
 		t.Errorf("matched fps %v, want young's alone", s.fpOK)
 	}
 }

@@ -146,16 +146,8 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 	defer close(f.finished)
 	defer f.cancel()
 	start := f.n * chunkSize
-	var resp *http.Response
-	class := ""
-	if f.n > 0 {
-		// No chunk of a version whose edges never matched its fp is let
-		// out, nor kept for other readers (S2).
-		class = f.s.fpChecked(ctx, l)
-	}
-	if class == "" {
-		resp, class = f.s.fetchLink(ctx, "chunk", l, start, start+f.size-1)
-	}
+	// Past chunk 0, fetchLink waits for the version's edges to match.
+	resp, pin, class := f.s.fetchLink(ctx, "chunk", l, start, start+f.size-1)
 	keep := f.keep
 	var got int64
 	var err error
@@ -169,8 +161,8 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 		}
 		if f.n == 0 {
 			// Ready once fp is checked: no byte of other content goes out.
-			if got, class, err = f.checkFP(ctx, l, resp.Body); class == "" && err == nil {
-				f.s.fpMatched(l.ID)
+			if got, class, err = f.checkFP(ctx, l, pin, resp.Body); class == "" && err == nil {
+				f.s.fpMatched(l.ID, pin)
 			}
 		} else {
 			// Ready once the first byte is on disk: a disk that fails is
