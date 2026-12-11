@@ -35,7 +35,7 @@ type metrics struct {
 	ttfb       prometheus.Histogram
 	inflight   prometheus.Gauge
 	chunks     *prometheus.CounterVec
-	fpMismatch prometheus.Counter
+	fpMismatch *prometheus.CounterVec
 	cacheBytes *prometheus.GaugeVec
 	hotBytes   *prometheus.CounterVec
 	locate     *prometheus.CounterVec
@@ -57,8 +57,8 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 			Help: "Link answers in progress."}),
 		chunks: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "link_seeder_cache_chunks_total",
 			Help: "Chunk cache events."}, []string{"op"}),
-		fpMismatch: prometheus.NewCounter(prometheus.CounterOpts{Name: "link_seeder_fp_mismatch_total",
-			Help: "Chunk 0 whose edges are not the descriptor's fp."}),
+		fpMismatch: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "link_seeder_fp_mismatch_total",
+			Help: "Checks of a version's edges (chunk 0, or a check before a later chunk) that are not the descriptor's fp, by what a match holds for: id, or locator (a clip without a strong ETag)."}, []string{"at"}),
 		cacheBytes: prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "link_seeder_cache_bytes",
 			Help: "Bytes of link chunks on a shard, counted every 10 minutes."}, []string{"shard", "kind"}),
 		hotBytes: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "link_seeder_hot_bytes_total",
@@ -84,7 +84,9 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 	for _, o := range chunkOps {
 		m.chunks.WithLabelValues(o).Add(0)
 	}
-	m.fpMismatch.Add(0)
+	for _, a := range []string{"id", "locator"} {
+		m.fpMismatch.WithLabelValues(a).Add(0)
+	}
 	for _, o := range locateOutcomes {
 		m.locate.WithLabelValues(o).Add(0)
 	}

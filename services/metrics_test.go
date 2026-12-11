@@ -65,7 +65,7 @@ func startSeries() []string {
 		}
 	}
 	s = append(s, "link_seeder_bytes_total{dir=rx,from=source,viewer=self}",
-		"link_seeder_upstream_ttfb_seconds_count{}", "link_seeder_inflight{}", "link_seeder_fp_mismatch_total{}")
+		"link_seeder_upstream_ttfb_seconds_count{}", "link_seeder_inflight{}", "link_seeder_fp_mismatch_total{at=id}", "link_seeder_fp_mismatch_total{at=locator}")
 	for _, op := range []string{"hit", "miss", "write", "skip", "drop"} {
 		s = append(s, "link_seeder_cache_chunks_total{op="+op+"}")
 	}
@@ -301,11 +301,11 @@ func TestFPMismatchCounted(t *testing.T) {
 	id, desc := mkMP4(t, a)
 	src := &mediaSource{content: b}
 	s, _, _ := newTestSeeder(t, map[string]http.Handler{"files.example.org:80": src}, map[string][]byte{id: desc})
-	before := testutil.ToFloat64(mt.fpMismatch)
+	before := testutil.ToFloat64(mt.fpMismatch.WithLabelValues("id"))
 	if rec := serve(s, linkReq(http.MethodGet, id, "b.mp4", "")); rec.Code != 404 {
 		t.Fatalf("%d, want 404 changed", rec.Code)
 	}
-	if got := testutil.ToFloat64(mt.fpMismatch) - before; got != 1 {
+	if got := testutil.ToFloat64(mt.fpMismatch.WithLabelValues("id")) - before; got != 1 {
 		t.Fatalf("fp mismatch moved by %v, want 1", got)
 	}
 }

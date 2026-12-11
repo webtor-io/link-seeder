@@ -719,8 +719,8 @@ func TestChunkDeadline(t *testing.T) {
 	s, dataDir, _ := newTestSeeder(t, map[string]http.Handler{"files.example.org:80": mux}, descs)
 	s.chunkTimeout = 200 * time.Millisecond
 	s.stallTimeout = 0
-	s.src.slots = newSlots(1, 1) // a slot left held refuses the next read
-	s.fpMatched(ids["drip"])     // chunk 1's own deadline, not that of the check of the edges
+	s.src.slots = newSlots(1, 1)  // a slot left held refuses the next read
+	s.fpMatched(ids["drip"], nil) // chunk 1's own deadline, not that of the check of the edges
 	for _, c := range []struct {
 		name, src, rng string
 		code           int

@@ -41,7 +41,7 @@ func (s *LinkSeeder) confirm(ctx context.Context, l *link, dir string) string {
 // class; kind labels the request. stale, a clip's check that asked no one
 // about the clip, is not kept.
 func (s *LinkSeeder) askVersion(ctx context.Context, kind string, l *link, dir string) string {
-	resp, class := s.fetchLink(ctx, kind, l, 0, 0)
+	resp, _, class := s.fetchLink(ctx, kind, l, 0, 0)
 	if class == classStale {
 		return class
 	}
@@ -123,11 +123,11 @@ func fpEdges(size int64) (headLen, tailFrom int64) {
 
 // checkFP writes chunk 0 from body into the temp file until fp's edges are
 // in: its head, and its tail when the chunk holds it (a file of one chunk);
-// a tail beyond the chunk is read meanwhile by a request of its own. got is
-// the bytes written; class is changed when the edges are not the
-// descriptor's fp, else the tail request's refusal; err is the source
-// stopping short.
-func (f *chunkFetch) checkFP(ctx context.Context, l *link, body io.Reader) (got int64, class string, err error) {
+// a tail beyond the chunk is read meanwhile by a request of its own, at pin,
+// the locator of an unpinned clip's chunk 0 (nil: as fetchLink). got is the
+// bytes written; class is changed when the edges are not the descriptor's
+// fp, else the tail request's refusal; err is the source stopping short.
+func (f *chunkFetch) checkFP(ctx context.Context, l *link, pin *locator, body io.Reader) (got int64, class string, err error) {
 	size := l.Src.Size
 	headLen, tailFrom := fpEdges(size)
 	need := size
@@ -141,7 +141,7 @@ func (f *chunkFetch) checkFP(ctx context.Context, l *link, body io.Reader) (got 
 		need = headLen
 		go func() {
 			defer close(tailDone)
-			tail, tailClass, tailErr = f.s.fetchTail(ctx, l, tailFrom)
+			tail, tailClass, tailErr = f.s.fetchTail(ctx, l, pin, tailFrom)
 		}()
 	} else {
 		close(tailDone)
@@ -173,15 +173,24 @@ func (f *chunkFetch) checkFP(ctx context.Context, l *link, body io.Reader) (got 
 		}
 	}
 	if fp, err := links.ContentFP(size, head, tail); err != nil || fp != l.FP {
-		mt.fpMismatch.Inc()
+		mt.fpMismatch.WithLabelValues(fpAt(pin)).Inc()
 		return got, classChanged, nil
 	}
 	return got, "", nil
 }
 
-// fetchTail reads bytes [from, l.Src.Size) of l: fp's tail beyond chunk 0.
-func (s *LinkSeeder) fetchTail(ctx context.Context, l *link, from int64) ([]byte, string, error) {
-	resp, class := s.fetchLink(ctx, "tail", l, from, l.Src.Size-1)
+// fpAt labels a check of edges at pin: locator, or id for nil.
+func fpAt(pin *locator) string {
+	if pin != nil {
+		return "locator"
+	}
+	return "id"
+}
+
+// fetchTail reads bytes [from, l.Src.Size) of l, at pin (fetchAt): fp's
+// tail beyond chunk 0.
+func (s *LinkSeeder) fetchTail(ctx context.Context, l *link, pin *locator, from int64) ([]byte, string, error) {
+	resp, class := s.fetchAt(ctx, "tail", l, pin, from, l.Src.Size-1)
 	if class != "" {
 		return nil, class, nil
 	}
@@ -200,40 +209,52 @@ type fpCheck struct {
 	class string
 }
 
-// fpMatched keeps that the edges of id's version matched its fp.
-func (s *LinkSeeder) fpMatched(id string) {
+// fpKey is what a check of edges holds for: an ID, at a locator of an
+// unpinned clip (pin), nil for any other link.
+type fpKey struct {
+	id  string
+	pin *locator
+}
+
+// fpMatched keeps that the edges of id's version matched its fp, at pin.
+func (s *LinkSeeder) fpMatched(id string, pin *locator) {
 	s.mu.Lock()
-	s.fpOK[id] = true
+	s.fpOK[id] = pin
 	s.mu.Unlock()
 }
 
-// fpChecked is "" once l's edges matched its fp on this pod: by chunk 0's
-// download, or by a check of the edges now, one per ID at a time that every
-// caller waits for (until its ctx is done: unreachable). Else the class of
-// the check's refusal; changed when the edges are not l's fp, which is not
-// kept: the next read checks again.
+// fpChecked is "" once l's edges matched its fp on this pod, at pin (an
+// unpinned clip's locator; nil for any other link: one match holds for the
+// ID): by chunk 0's download, or by a check of the edges now, at pin, one
+// per ID and pin at a time that every caller waits for (until its ctx is
+// done: unreachable). A match at another locator does not count: a new
+// locator may serve another encoding. Else the class of the check's
+// refusal; changed when the edges are not l's fp, which is not kept: the
+// next read checks again.
 // ponytail: the check runs before the chunk's request, a round trip more on
-// the first read past chunk 0 of a version on the pod; run both at once if
-// 2.19 shows the wait.
-func (s *LinkSeeder) fpChecked(ctx context.Context, l *link) string {
+// the first read past chunk 0 of a version (of an unpinned clip's locator,
+// and its first exact read there) on the pod; run both at once if 2.19
+// shows the wait.
+func (s *LinkSeeder) fpChecked(ctx context.Context, l *link, pin *locator) string {
+	k := fpKey{l.ID, pin}
 	s.mu.Lock()
-	if s.fpOK[l.ID] {
+	if at, ok := s.fpOK[l.ID]; ok && at == pin {
 		s.mu.Unlock()
 		return ""
 	}
-	c := s.fpChecks[l.ID]
+	c := s.fpChecks[k]
 	if c == nil {
 		c = &fpCheck{done: make(chan struct{})}
-		s.fpChecks[l.ID] = c
+		s.fpChecks[k] = c
 		s.mu.Unlock()
 		// Its own deadline: a reader that leaves does not fail the others.
 		cctx, cancel := context.WithTimeout(context.Background(), s.chunkTimeout)
-		c.class = s.checkEdges(cctx, l)
+		c.class = s.checkEdges(cctx, l, pin)
 		cancel()
 		s.mu.Lock()
-		delete(s.fpChecks, l.ID)
+		delete(s.fpChecks, k)
 		if c.class == "" {
-			s.fpOK[l.ID] = true
+			s.fpOK[l.ID] = pin
 		}
 		s.mu.Unlock()
 		close(c.done)
@@ -248,12 +269,12 @@ func (s *LinkSeeder) fpChecked(ctx context.Context, l *link) string {
 	}
 }
 
-// checkEdges reads fp's edges of l from its source, the tail under the
-// head's slot, and is "" when they hash to l's fp, changed when not, else
-// the class of the refusal.
-func (s *LinkSeeder) checkEdges(ctx context.Context, l *link) string {
+// checkEdges reads fp's edges of l from its source, at pin (fetchAt), the
+// tail under the head's slot, and is "" when they hash to l's fp, changed
+// when not, else the class of the refusal.
+func (s *LinkSeeder) checkEdges(ctx context.Context, l *link, pin *locator) string {
 	headLen, tailFrom := fpEdges(l.Src.Size)
-	resp, class := s.fetchLink(ctx, "head", l, 0, headLen-1)
+	resp, class := s.fetchAt(ctx, "head", l, pin, 0, headLen-1)
 	if class != "" {
 		return class
 	}
@@ -262,7 +283,7 @@ func (s *LinkSeeder) checkEdges(ctx context.Context, l *link) string {
 	if _, err := io.ReadFull(resp.Body, head); err != nil {
 		return classUnreachable
 	}
-	tail, class, err := s.fetchTail(ctx, l, tailFrom)
+	tail, class, err := s.fetchTail(ctx, l, pin, tailFrom)
 	if class != "" {
 		return class
 	}
@@ -270,7 +291,7 @@ func (s *LinkSeeder) checkEdges(ctx context.Context, l *link) string {
 		return classUnreachable
 	}
 	if fp, err := links.ContentFP(l.Src.Size, head, tail); err != nil || fp != l.FP {
-		mt.fpMismatch.Inc()
+		mt.fpMismatch.WithLabelValues(fpAt(pin)).Inc()
 		return classChanged
 	}
 	return ""

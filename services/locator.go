@@ -216,38 +216,79 @@ func (s *LinkSeeder) dropLocator(id string, loc *locator) {
 // stream's check (watch) of a clip never locates: it asks the CDN of the
 // locator in memory (peekLocator), and is stale without one or when that
 // CDN answers gone or denied, which drops the locator.
-func (s *LinkSeeder) fetchLink(ctx context.Context, kind string, l *link, start, end int64) (*http.Response, string) {
+//
+// No chunk past 0 of a version whose edges never matched its fp is let out,
+// nor kept for other readers (S2), nor an exact read of an unpinned clip:
+// its request waits for fpChecked, once per ID, and of an unpinned clip once
+// per locator, at the locator the bytes are then asked from; a refusal of
+// that check answers as the request's would. An unpinned clip's other
+// encoding passes the same length and Last-Modified, so unlike a file's or a
+// pinned clip's validator they do not hold its exact reads to one version.
+// pin is the locator of an unpinned clip's answer, nil for any other link.
+func (s *LinkSeeder) fetchLink(ctx context.Context, kind string, l *link, start, end int64) (resp *http.Response, pin *locator, class string) {
+	resp, pin, _, class = s.fetchFrom(ctx, kind, l, start, end, nil)
+	return resp, pin, class
+}
+
+// fetchFrom is fetchLink once stale, a clip's locator in memory, answered
+// gone or denied (nil: none did): it is located once more, and the answer
+// stands. final: a gone or denied about the answer stands too, as its
+// locator was located during this call or stale was given.
+func (s *LinkSeeder) fetchFrom(ctx context.Context, kind string, l *link, start, end int64, stale *locator) (resp *http.Response, pin *locator, final bool, class string) {
+	gate := kind == "chunk" && start > 0 || kind == "exact" && l.unpinned()
+	if gate && !l.unpinned() {
+		if class = s.fpChecked(ctx, l, nil); class != "" {
+			return nil, nil, false, class
+		}
+	}
 	if l.Clip == nil {
-		return s.src.fetch(ctx, kind, l.Src, start, end)
+		resp, class = s.src.fetch(ctx, kind, l.Src, start, end)
+		return resp, nil, false, class
 	}
 	if kind == "watch" {
 		loc := s.peekLocator(l.ID)
 		if loc == nil {
-			return nil, classStale
+			return nil, nil, false, classStale
 		}
-		src := l.Src
-		src.URL, src.Loc = loc.url, loc
-		resp, class := s.src.fetch(ctx, kind, src, start, end)
+		resp, class = s.fetchAt(ctx, kind, l, loc, start, end)
 		if class == classGone || class == classDenied {
 			s.dropLocator(l.ID, loc)
-			return nil, classStale
+			return nil, nil, false, classStale
 		}
-		return resp, class
+		return resp, nil, false, class
 	}
-	var stale *locator
 	for {
 		loc, located, class := s.locatorOf(ctx, l, stale)
 		if class != "" {
-			return nil, class
+			return nil, nil, false, class
 		}
-		src := l.Src
-		src.URL, src.Loc = loc.url, loc
-		resp, class := s.src.fetch(ctx, kind, src, start, end)
-		if class != classGone && class != classDenied || located || stale != nil {
-			return resp, class
+		if l.unpinned() {
+			pin = loc
+			if gate {
+				class = s.fpChecked(ctx, l, pin)
+			}
+		}
+		if class == "" {
+			resp, class = s.fetchAt(ctx, kind, l, loc, start, end)
+		}
+		final = located || stale != nil
+		if class != classGone && class != classDenied || final {
+			return resp, pin, final, class
 		}
 		stale = loc
 	}
+}
+
+// fetchAt is s.src.fetch of bytes [start, end] of a clip l at loc; with loc
+// nil, it is fetchLink's.
+func (s *LinkSeeder) fetchAt(ctx context.Context, kind string, l *link, loc *locator, start, end int64) (*http.Response, string) {
+	if loc == nil {
+		resp, _, class := s.fetchLink(ctx, kind, l, start, end)
+		return resp, class
+	}
+	src := l.Src
+	src.URL, src.Loc = loc.url, loc
+	return s.src.fetch(ctx, kind, src, start, end)
 }
 
 // locateRetry is the seconds, rounded up, until id may be located again
