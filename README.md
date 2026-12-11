@@ -94,20 +94,24 @@ the dir and every chunk download.
   changed` and drops the ID's chunks on the node; `gone`, `changed` or
   `denied` forget the match, and so does the sweep once the ID's last
   confirmation is 60 s old. An exact read confirms the source, not the
-  content: it matches nothing. Chunks read from disk are not checked again:
+  content: its bytes match nothing, and it waits for no match, but for an
+  unpinned clip's (below). Chunks read from disk are not checked again:
   they were written after the match.
 - A clip without a strong `ETag` (below) has its match held per locator,
   not per ID: a new locator may serve another encoding of the same length.
-  Chunk 0's tail is read at chunk 0's locator; a later chunk is asked only
-  from a locator whose edges matched, and the check and the chunk's request
-  go to the same locator. A locator replaced mid-read (expiry, or its CDN's
-  `gone`/`denied`) is checked before its first byte goes out: one more edge
-  check if it serves the same bytes; a mismatch cuts the read at that chunk
-  (`404 changed` when it is the read's first), so no response joins chunks of two
-  encodings, and THP's resume (`bytes=N-`) gets `404 changed` too. A
-  refused check of a locator not located by that read relocates once, as a
-  refused chunk does. A file, and a clip pinned by a strong `ETag`, keep one
-  match per ID.
+  Chunk 0's tail is read at chunk 0's locator; a later chunk, and an exact
+  read, is asked only from a locator whose edges matched, and the check and
+  the request go to the same locator. A locator replaced mid-read (expiry,
+  or its CDN's `gone`/`denied`) is checked before its first byte goes out:
+  one more edge check if it serves the same bytes, one per locator on the
+  pod, which every read there waits for; a mismatch cuts the read at that
+  chunk (`404 changed` when it is the read's first, and for an exact read),
+  so no response joins chunks of two encodings, and THP's resume
+  (`bytes=N-`) gets `404 changed` too. A refused check of a locator not
+  located by that read relocates once, as a refused chunk does; so does a
+  `gone` or `denied` of chunk 0's tail, and chunk 0 is then asked again with
+  its tail at the new locator, so its head and tail come from one. A file,
+  and a clip pinned by a strong `ETag`, keep one match per ID.
 - Not written: reads with `X-Role: vault`, descriptors with `no-store`,
   answers of the source with `Cache-Control: no-store` or `private` (that
   chunk), the cache switched `off` (then not read either), and chunks past
@@ -224,10 +228,13 @@ CDN address that the link-resolver of this node makes on request.
   dropped, and a hop over http onto the locator's host is refused `denied`
   before it is dialed.
 - Chunks are written only under a strong `ETag`; without one every miss is read
-  through, and fp's edges are checked at every locator its chunks come from
-  (Piece cache, above). An exact read (at most 256 KiB, one request at one
-  locator) is not checked, as for any link. `cache: off` applies as to any
-  link.
+  through, and fp's edges are checked at every locator its chunks or exact
+  reads come from (Piece cache, above). A file's exact read needs no check:
+  `If-Match` or `If-Unmodified-Since` holds every request to one version.
+  An unpinned clip's other encoding has the same length and `Last-Modified`,
+  so a player's small ranges across responses could join two encodings: its
+  first exact read at a locator costs one edge check (head and tail, 64 KiB
+  each). `cache: off` applies as to any link.
 - A refusal of `Locate` is the ID's answer on the pod without a new call:
   `gone`, `changed`, `off`, `denied` and `refused` for 60 s, `unreachable` for
   30 s, `busy` until its `Retry-After`. Each call is an engine run that spends

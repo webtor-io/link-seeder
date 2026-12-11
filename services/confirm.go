@@ -232,8 +232,9 @@ func (s *LinkSeeder) fpMatched(id string, pin *locator) {
 // refusal; changed when the edges are not l's fp, which is not kept: the
 // next read checks again.
 // ponytail: the check runs before the chunk's request, a round trip more on
-// the first read past chunk 0 of a version (of an unpinned clip's locator)
-// on the pod; run both at once if 2.19 shows the wait.
+// the first read past chunk 0 of a version (of an unpinned clip's locator,
+// and its first exact read there) on the pod; run both at once if 2.19
+// shows the wait.
 func (s *LinkSeeder) fpChecked(ctx context.Context, l *link, pin *locator) string {
 	k := fpKey{l.ID, pin}
 	s.mu.Lock()

@@ -27,7 +27,7 @@ type link struct {
 // unpinned reports whether l is a clip whose version no strong ETag pins: a
 // new locator may serve another encoding of the same length (measure 4.0,
 // finding 4), so its chunks are not kept and its edges are checked at each
-// locator its chunks come from.
+// locator its chunks and exact reads come from.
 func (l *link) unpinned() bool {
 	return l.Clip != nil && l.Src.ETag == ""
 }

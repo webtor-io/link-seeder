@@ -145,13 +145,9 @@ var createTemp = os.CreateTemp
 func (f *chunkFetch) download(ctx context.Context, l *link) {
 	defer close(f.finished)
 	defer f.cancel()
-	start := f.n * chunkSize
-	// Past chunk 0, fetchLink waits for the version's edges to match.
-	resp, pin, class := f.s.fetchLink(ctx, "chunk", l, start, start+f.size-1)
+	resp, got, class, err := f.ask(ctx, l)
 	keep := f.keep
-	var got int64
-	var err error
-	if class == "" {
+	if resp != nil {
 		defer resp.Body.Close()
 		if noStore(resp.Header) {
 			keep = ""
@@ -159,21 +155,11 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 				mt.chunks.WithLabelValues("skip").Inc()
 			}
 		}
-		if f.n == 0 {
-			// Ready once fp is checked: no byte of other content goes out.
-			if got, class, err = f.checkFP(ctx, l, pin, resp.Body); class == "" && err == nil {
-				f.s.fpMatched(l.ID, pin)
-			}
-		} else {
-			// Ready once the first byte is on disk: a disk that fails is
-			// 500 before the 206 goes out, not a cut after it.
-			got, err = io.CopyN(f, resp.Body, 1)
-		}
-		if err != nil {
-			class = classUnreachable
-			if errors.Is(err, errLocalWrite) {
-				class = classLocal
-			}
+	}
+	if err != nil {
+		class = classUnreachable
+		if errors.Is(err, errLocalWrite) {
+			class = classLocal
 		}
 	}
 	f.s.answered(ctx, l.ID, f.dir, class)
@@ -231,6 +217,49 @@ func (f *chunkFetch) download(ctx context.Context, l *link) {
 	f.s.mu.Unlock()
 	if last { // its readers left while it ran
 		_ = f.file.Close()
+	}
+}
+
+// ask asks the source for the chunk and writes its first bytes: of chunk 0
+// until fp's edges are checked (checkFP), of a later one its first byte.
+// resp is the source's answer, nil when it refused; class and err are
+// checkFP's, or the first byte's err. fp's tail refused gone or denied at
+// chunk 0's locator in memory is that locator's expiry, as for a refused
+// chunk: it is located once more, and chunk 0 asked anew with its tail
+// there, so both edges come from one locator.
+func (f *chunkFetch) ask(ctx context.Context, l *link) (*http.Response, int64, string, error) {
+	start := f.n * chunkSize
+	var stale *locator
+	for {
+		// Past chunk 0, fetchFrom waits for the version's edges to match.
+		resp, pin, final, class := f.s.fetchFrom(ctx, "chunk", l, start, start+f.size-1, stale)
+		switch {
+		case class != "":
+			return nil, 0, class, nil
+		case f.n > 0:
+			// Ready once the first byte is on disk: a disk that fails is
+			// 500 before the 206 goes out, not a cut after it.
+			got, err := io.CopyN(f, resp.Body, 1)
+			return resp, got, "", err
+		}
+		// Ready once fp is checked: no byte of other content goes out.
+		got, class, err := f.checkFP(ctx, l, pin, resp.Body)
+		if pin == nil || final || class != classGone && class != classDenied {
+			if class == "" && err == nil {
+				f.s.fpMatched(l.ID, pin)
+			}
+			return resp, got, class, err
+		}
+		// Not ready: no reader read the bytes written, and those past
+		// written are never read.
+		_ = resp.Body.Close()
+		f.mu.Lock()
+		f.written = 0
+		f.mu.Unlock()
+		if _, err := f.file.Seek(0, io.SeekStart); err != nil {
+			return nil, 0, "", fmt.Errorf("%w: %w", errLocalWrite, err)
+		}
+		stale = pin
 	}
 }
 
