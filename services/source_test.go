@@ -395,8 +395,13 @@ func TestFetchLogsNoAddress(t *testing.T) {
 					if class != r.want {
 						t.Errorf("logged class %v, want %q", class, r.want)
 					}
-					if _, ok := e.Data["host"]; !ok {
-						t.Errorf("refusal without host: %s", line)
+					// The site, never the host: a subdomain may be the
+					// user's (a bucket, a tenant of a hosting platform).
+					if _, ok := e.Data["source"]; !ok {
+						t.Errorf("refusal without source: %s", line)
+					}
+					if _, ok := e.Data["host"]; ok {
+						t.Errorf("refusal logs the host: %s", line)
 					}
 					if _, ok := e.Data["status"]; !ok {
 						t.Errorf("refusal without status: %s", line)
@@ -588,6 +593,32 @@ func TestFetchClientGone(t *testing.T) {
 		unreachable := delta(t, before)["link_seeder_upstream_requests_total{kind=exact,outcome=unreachable}"]
 		if class != classUnreachable || gone && (warns != 0 || unreachable != 0) || !gone && (warns != 1 || unreachable != 1) {
 			t.Fatalf("client gone %v: class %q, %d Warn lines, unreachable +%v", gone, class, warns, unreachable)
+		}
+	}
+}
+
+// A refused read logs the site the source is on: the registrable domain of
+// its host (eTLD+1 by the ICANN section of the public suffix list), a hosting
+// platform's suffix rather than its tenant, "ip" for an address, "" for none.
+// The same as rest-api's link refusal line (services/links.go linkSource).
+func TestSourceDomain(t *testing.T) {
+	for host, want := range map[string]string{
+		"files.example.org":                  "example.org",
+		"Files.Example.ORG.":                 "example.org",
+		"files.example.org:8443":             "example.org",
+		"alice.github.io":                    "github.io",
+		"bucket-1a2b.s3.de.io.cloud.ovh.net": "ovh.net",
+		"cdn.example.co.uk":                  "example.co.uk",
+		"10.0.0.1":                           "ip",
+		"10.0.0.1:80":                        "ip",
+		"[2001:db8::1]:443":                  "ip",
+		"127.1":                              "ip",
+		"localhost":                          "",
+		"co.uk":                              "",
+		"":                                   "",
+	} {
+		if got := sourceDomain(host); got != want {
+			t.Errorf("sourceDomain(%q) = %q, want %q", host, got, want)
 		}
 	}
 }

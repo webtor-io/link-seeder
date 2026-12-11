@@ -18,6 +18,7 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/urfave/cli"
 	"github.com/webtor-io/torrent-store/links"
+	"golang.org/x/net/publicsuffix"
 )
 
 // A link's address is the user's to choose, so reads of it go through their
@@ -379,10 +380,12 @@ func contentRange(h string) (start, end, total int64, ok bool) {
 	return start, end, total, err1 == nil && err2 == nil && err3 == nil
 }
 
-// refuse logs a refused read and returns its class. The line names the host
-// of the hop and never the address: a path or a query may be a secret.
+// refuse logs a refused read and returns its class. The line names the site
+// of the hop (sourceDomain) and never the address or the host: a path or a
+// query may be a secret, and a subdomain may be the user's own (a bucket, a
+// hosting platform's tenant).
 func (c *sourceClient) refuse(host string, status int, class string, err error) string {
-	e := log.WithFields(log.Fields{"host": host, "class": class, "status": status})
+	e := log.WithFields(log.Fields{"source": sourceDomain(host), "class": class, "status": status})
 	if err != nil {
 		e = e.WithError(cause(err))
 	}
@@ -480,6 +483,40 @@ func nonPublicAddrClass(a netip.Addr) string {
 	// After the checks above: :: and ::1 are in the IPv4-compatible prefix.
 	if v4, ok := embeddedIPv4(a); ok {
 		return nonPublicAddrClass(v4)
+	}
+	return ""
+}
+
+// sourceDomain is the site host (a URL's host, a port allowed) is on, for a
+// log line: its registrable domain (eTLD+1 by the ICANN section of the public
+// suffix list, lower case), or "ip" for an IP address. A hosting platform's
+// suffix is the site: alice.github.io logs github.io. "" for no host or no
+// registrable domain (localhost, co.uk). rest-api's link refusal line does
+// the same (services/links.go linkSource).
+func sourceDomain(host string) string {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.ToLower(strings.Trim(host, "[]")), ".")
+	if host == "" {
+		return ""
+	}
+	// A last label that starts with a digit makes the host IPv4 to a browser
+	// (127.1, 10.0x1); no top-level domain does.
+	last := host[strings.LastIndexByte(host, '.')+1:]
+	if _, err := netip.ParseAddr(host); err == nil || last != "" && last[0] >= '0' && last[0] <= '9' {
+		return "ip"
+	}
+	// A private suffix (r2.dev, github.io) gives its tenant to eTLD+1, and the
+	// tenant is the user's: climb to an ICANN suffix or a single label, and
+	// keep the one label before it.
+	ps, icann := publicsuffix.PublicSuffix(host)
+	for !icann && strings.Contains(ps, ".") {
+		ps, icann = publicsuffix.PublicSuffix(ps[strings.IndexByte(ps, '.')+1:])
+	}
+	rest, ok := strings.CutSuffix(host, "."+ps)
+	if l := rest[strings.LastIndexByte(rest, '.')+1:]; ok && l != "" {
+		return l + "." + ps
 	}
 	return ""
 }
