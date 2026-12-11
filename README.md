@@ -78,7 +78,12 @@ the dir and every chunk download.
   only, until the first sweep after it is 60 s old (sweeps run every 10
   min); not one from this pod's disk, nor one whose reader left before the
   source answered (a request's 30 s running out is kept: the source is
-  slow).
+  slow). Each refused read logs one warning, `refused a link source read`,
+  with `class`, `status` and `source`: the site of the hop (its registrable
+  domain, eTLD+1 by the ICANN section of the public suffix list; a hosting
+  platform's suffix, never its tenant; `ip` for an address), never the
+  host, the path or the query -- a subdomain may be the user's own bucket.
+  rest-api's link refusal line names its source the same way.
 - fp is checked when chunk 0 is fetched: chunk 0 is not let out until its
   edges (64 KiB each end; the tail beyond the chunk by a request of its own,
   a file of one chunk whole) hash to the descriptor's `fp`, else `404
