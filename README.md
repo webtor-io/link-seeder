@@ -232,9 +232,11 @@ CDN address that the link-resolver of this node makes on request.
   reads come from (Piece cache, above). A file's exact read needs no check:
   `If-Match` or `If-Unmodified-Since` holds every request to one version.
   An unpinned clip's other encoding has the same length and `Last-Modified`,
-  so a player's small ranges across responses could join two encodings: its
-  first exact read at a locator costs one edge check (head and tail, 64 KiB
-  each). `cache: off` applies as to any link.
+  so a player's small ranges across responses could join two encodings: each
+  exact read at a locator waits for its edges (head and tail, 64 KiB each) to
+  match. A match is checked once per locator; a mismatch is not kept, so at a
+  locator serving another encoding every read checks again before its `404
+  changed`, until the locator expires. `cache: off` applies as to any link.
 - A refusal of `Locate` is the ID's answer on the pod without a new call:
   `gone`, `changed`, `off`, `denied` and `refused` for 60 s, `unreachable` for
   30 s, `busy` until its `Retry-After`. Each call is an engine run that spends
